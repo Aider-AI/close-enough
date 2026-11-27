@@ -7,6 +7,7 @@
 // the top of the keyboard on screen. The test finds the keyboard in Messages' element tree as the element of the
 // keyboard's width and height. The environment gives these values (xcodebuild passes TEST_RUNNER_X as X):
 //   DEMO_TOUCHES   the path of the touches file
+//   DEMO_THREAD    the start of a thread's name in Messages' list: open that thread first
 //   DEMO_DUMP=1    print Messages' element tree, and type nothing
 
 #import <XCTest/XCTest.h>
@@ -26,6 +27,14 @@
     XCUIApplication *messages = [[XCUIApplication alloc] initWithBundleIdentifier:@"com.apple.MobileSMS"];
     [messages activate];
     [NSThread sleepForTimeInterval:2.0];
+    NSString *thread = env[@"DEMO_THREAD"];
+    if (thread.length) {
+        NSPredicate *named = [NSPredicate predicateWithFormat:@"label BEGINSWITH %@", thread];
+        XCUIElement *row = [[messages.cells matchingPredicate:named] firstMatch];
+        XCTAssertTrue([row waitForExistenceWithTimeout:10], @"Messages lists no thread %@", thread);
+        [row tap];
+        [NSThread sleepForTimeInterval:1.5];  // the thread slides in
+    }
     if ([env[@"DEMO_DUMP"] isEqual:@"1"]) {
         NSLog(@"DEMO_TREE\n%@", messages.debugDescription);
         return;
@@ -113,6 +122,11 @@
 
     [NSThread sleepForTimeInterval:2.0];  // the last decode settles
     NSLog(@"DEMO_RESULT %@", field.value);
+    // Where the thread's title ends and the message box, at its tallest, begins: scripts/demo.sh cuts out the empty
+    // band between them. A new message has no title, and logs 0.
+    XCUIElement *title = messages.buttons[@"ConversationTitle"];
+    double titleBottom = title.exists ? CGRectGetMaxY(title.frame) : 0;
+    NSLog(@"DEMO_LAYOUT %.1f %.1f", titleBottom, field.frame.origin.y);
 }
 
 @end
