@@ -45,7 +45,7 @@ SEED = 3  # one whose touches the Python decoder reads exactly (--try)
 TAP_HOLD = 0.07  # from touch-down to lift-off
 TAP_GAP = 0.30  # from one tap's touch-down to the next
 WORD_GAP = 0.30  # from a swipe's lift-off to the next touch, and before a swipe
-SWIPE_STEP = 0.0123  # between the points that kb/sim.py makes, 0.15 key widths apart: about 12 key widths a second
+SWIPE_SPEED = 20.5  # along the path, in key units a second: a fast real swipe, about 0.6 s for a five-letter word
 # The test runner seems to round each gap between a path's points up to whole 60 Hz frames: points 25 or 37 ms apart
 # play about a third slower, and points 16 ms apart play the whole path in about 0.2 s. So a swipe is resampled along
 # its path every 1/30 s, two frames, and its times are written 33.2 ms apart; 33.4 ms would round up to three frames.
@@ -115,7 +115,7 @@ def touches(text: str, seed: int) -> list[dict]:
             # A tap's next touch is timed from this touch-down, as a typist's taps overlap in rhythm.
         else:
             raw = np.array(draw(lambda: sim_swipe(what, rng), lambda p: p[0][:2]))
-            t_raw = np.arange(len(raw)) * SWIPE_STEP
+            t_raw = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(raw, axis=0).T))]) / SWIPE_SPEED
             # The last frame may come a few ms after the path ends; the finger rests on the last point until then.
             frames = np.arange(int(np.ceil(t_raw[-1] / SWIPE_FRAME - 1e-9)) + 1) * SWIPE_FRAME
             xs, ys = np.interp(frames, t_raw, raw[:, 0]), np.interp(frames, t_raw, raw[:, 1])
