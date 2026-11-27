@@ -6,6 +6,11 @@
 #                                              (DEVELOPMENT_TEAM in its project.pbxproj).
 #     With the phone's UDID (xcrun devicectl list devices), Xcode registers the phone with the team. A free team
 #     needs a registered phone before it can make a provisioning profile.
+#   scripts/ios.sh ipa                         a Release archive, signed for App Store Connect, in ios/build/export.
+#   scripts/ios.sh upload                      the same archive, sent to App Store Connect for TestFlight. It needs a
+#                                              clean tree, and an app record with the Release bundle ID.
+#     Both sign with the Release team, which must be a paid team, and upload as the Apple ID signed in to Xcode.
+#     Each archive gets a new build number, the UTC time, because App Store Connect takes a build number only once.
 # With no flag it builds Debug: the developer's own keyboard, with the typing log and the server (KB_DEV,
 # ios/project.yml). --release builds Release: the keyboard for other people, with no network and no Full Access.
 # The values from .env (.env.example lists them; a variable already set in the shell wins):
@@ -31,6 +36,15 @@ for a in "$@"; do
   esac
 done
 set -- ${args[@]+"${args[@]}"}
+mode=${1:-sim}
+case "$mode" in
+  sim|device) ;;
+  ipa|upload) config=Release; action=archive ;;
+  *) echo "unknown mode $mode: use sim, device, ipa or upload" >&2; exit 1 ;;
+esac
+# A build for a phone: it needs a signing team.
+phone=yes
+[ "$mode" = sim ] && phone=
 for k in APPLE_TEAM_ID KB_BUNDLE_ID_PREFIX KB_RELEASE_TEAM_ID KB_RELEASE_BUNDLE_ID_PREFIX KB_SERVER_URL KB_USER_JUDGE; do
   if [ -z "${!k:-}" ] && [ -f .env ]; then
     printf -v "$k" '%s' "$(sed -n "s/^$k=//p" .env | tail -1)"
@@ -42,22 +56,30 @@ done
 export KB_ENV_SERVER_URL="$KB_SERVER_URL"
 unset KB_SERVER_URL
 if [ -z "$KB_BUNDLE_ID_PREFIX" ]; then
-  [ "${1:-sim}" = device ] && { echo "KB_BUNDLE_ID_PREFIX is not set: add a prefix of your own to .env" >&2; exit 1; }
+  [ -n "$phone" ] && { echo "KB_BUNDLE_ID_PREFIX is not set: add a prefix of your own to .env" >&2; exit 1; }
   export KB_BUNDLE_ID_PREFIX=local.closeenough
 fi
 : "${KB_RELEASE_TEAM_ID:=$APPLE_TEAM_ID}"
 : "${KB_RELEASE_BUNDLE_ID_PREFIX:=$KB_BUNDLE_ID_PREFIX.store}"
 export KB_RELEASE_TEAM_ID KB_RELEASE_BUNDLE_ID_PREFIX
+# The commit that the build comes from, for the home screen and each log record. It is read through ios/, so that
+# a link to this script from another folder still names this repo's commit. "-dirty": the tree has changes that
+# are not committed.
+top=$(git -C ios rev-parse --show-toplevel)
+commit=$(git -C "$top" rev-parse --short=7 HEAD)
+[ -z "$(git -C "$top" status --porcelain)" ] || commit+=-dirty
+# A build that goes to testers must name a real commit.
+[ "$mode" = upload ] && [[ "$commit" == *-dirty ]] && { echo "upload needs a clean tree: commit first" >&2; exit 1; }
 (cd ios && xcodegen generate --quiet)
 dest='generic/platform=iOS Simulator'
 extra=()
-if [ "${1:-sim}" = device ]; then
+if [ -n "$phone" ]; then
   team=APPLE_TEAM_ID
   [ "$config" = Release ] && team=KB_RELEASE_TEAM_ID
   [ -n "${!team}" ] || { echo "$team is not set: add it to .env" >&2; exit 1; }
   dest='generic/platform=iOS'
   extra=(-allowProvisioningUpdates)
-  if [ -n "${2:-}" ]; then
+  if [ "$mode" = device ] && [ -n "${2:-}" ]; then
     dest="id=$2"
     extra+=(-allowProvisioningDeviceRegistration)
   fi
@@ -65,7 +87,7 @@ fi
 # A test build links llama.cpp (ios/project.yml). Its library must be newer than the script that builds it: a
 # Simulator library from before the patch to 1,024 sequences failed the probe's context.
 sdk=iphonesimulator
-[ "${1:-sim}" = device ] && sdk=iphoneos
+[ -n "$phone" ] && sdk=iphoneos
 # The packages do not take the project's EXCLUDED_ARCHS. A Release build for the Simulator then builds KBTrain for
 # x86_64 too, where MLX has no Float16, and fails. On a Mac with Apple silicon, the Simulator needs arm64 only.
 [ "$sdk" = iphonesimulator ] && extra+=(ARCHS=arm64)
@@ -79,22 +101,50 @@ if grep -q 'package: KBDecoder' ios/project.yml; then
   extra+=(SWIFT_OPTIMIZATION_LEVEL=-O GCC_OPTIMIZATION_LEVEL=3)  # the judge's C code too (ios/Judge)
 fi
 [ -n "$KB_USER_JUDGE" ] && extra+=("KB_USER_JUDGE=$KB_USER_JUDGE")
-# The commit that the build comes from, for the home screen and each log record. It is read through ios/, so that
-# a link to this script from another folder still names this repo's commit. "-dirty": the tree has changes that
-# are not committed.
-top=$(git -C ios rev-parse --show-toplevel)
-commit=$(git -C "$top" rev-parse --short=7 HEAD)
-[ -z "$(git -C "$top" status --porcelain)" ] || commit+=-dirty
 extra+=("KB_BUILD_COMMIT=$commit")
+if [ "$action" = archive ]; then
+  archive=ios/build/KeyboardLab.xcarchive
+  rm -rf "$archive"
+  extra+=(-archivePath "$archive" "CURRENT_PROJECT_VERSION=$(date -u +%Y%m%d%H%M)")
+  app="$archive/Products/Applications/KeyboardLab.app"
+else
+  app="ios/build/Build/Products/$config-$sdk/KeyboardLab.app"
+fi
 xcodebuild -project ios/KeyboardLab.xcodeproj -scheme "$scheme" -configuration "$config" -destination "$dest" \
   -derivedDataPath ios/build ${extra[@]+"${extra[@]}"} -quiet "$action"
 # A Release bundle must name no server and no app group.
 if [ "$config" = Release ]; then
-  products="ios/build/Build/Products/Release-$sdk"
-  for plist in "$products/KeyboardLab.app/Info.plist" "$products/KeyboardLab.app/PlugIns/KeyboardLabKeys.appex/Info.plist"; do
+  for plist in "$app/Info.plist" "$app/PlugIns/KeyboardLabKeys.appex/Info.plist"; do
     for key in KBServerURL KBAppGroup; do
       v=$(/usr/libexec/PlistBuddy -c "Print :$key" "$plist" 2>/dev/null || true)
       [ -z "$v" ] || { echo "error: $plist has $key set; a Release bundle must not" >&2; exit 1; }
     done
   done
+fi
+if [ "$action" = archive ]; then
+  # Xcode signs the archive again for App Store Connect, and either writes the .ipa or uploads it. The build number
+  # stays the one set above.
+  destination=export
+  [ "$mode" = upload ] && destination=upload
+  options=ios/build/ExportOptions.plist
+  cat > "$options" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>method</key><string>app-store-connect</string>
+	<key>destination</key><string>$destination</string>
+	<key>teamID</key><string>$KB_RELEASE_TEAM_ID</string>
+	<key>signingStyle</key><string>automatic</string>
+	<key>manageAppVersionAndBuildNumber</key><false/>
+	<key>uploadSymbols</key><true/>
+</dict>
+</plist>
+EOF
+  rm -rf ios/build/export
+  xcodebuild -exportArchive -archivePath "$archive" -exportOptionsPlist "$options" -exportPath ios/build/export \
+    -allowProvisioningUpdates
+  version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")
+  build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist")
+  echo "$mode: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist") $version ($build), commit $commit"
 fi
