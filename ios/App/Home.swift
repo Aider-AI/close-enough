@@ -99,7 +99,7 @@ struct HomeView: View {
                     .padding(.bottom, 8)
                 Text(name)
                     .font(.largeTitle.bold())
-                Text("Type fast and sloppy.\nGet the words you meant.")
+                Text("Type fast without aiming.\nGet the words you meant.")
                     .font(.title3)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
