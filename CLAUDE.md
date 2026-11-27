@@ -1,6 +1,7 @@
 # Notes for coding agents
 
-Read `README.md` first. It covers the decoder, the two builds, building and measuring.
+Read `README.md` first. It covers the decoder and the two builds. `docs/building.md` covers building, uploading to
+TestFlight, the log server and measuring.
 
 - `data/`, `models/`, `vendor/`, `results/` and `.env` are git-ignored. Never add them, and never use `git add -f`
   on anything inside them.
