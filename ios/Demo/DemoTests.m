@@ -103,7 +103,10 @@
         if (wait > 0) [NSThread sleepForTimeInterval:wait];
         late = MAX(late, -wait);
         NSError *err = nil;
+        double sent = NSDate.date.timeIntervalSince1970;
         XCTAssertTrue([records[k] synthesizeWithError:&err], @"touch %lu was not sent: %@", k, err);
+        NSLog(@"DEMO_TOUCH %lu %@ at %.3f s, %.3f s long, took %.3f s", k, demo[@"touches"][k][@"what"], sent - t0,
+              [[demo[@"touches"][k][@"pts"] lastObject][2] doubleValue], NSDate.date.timeIntervalSince1970 - sent);
     }
     NSLog(@"DEMO_REPLAY_END %.3f", NSDate.date.timeIntervalSince1970);
     NSLog(@"DEMO_LATE %.3f s at most", late);

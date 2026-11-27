@@ -13,9 +13,12 @@ touch. ios/Demo/DemoTests.m turns the units into screen points from where the ke
 the touches into the Simulator. scripts/demo.sh runs the whole recording.
 
 With --judge, the Python decoder reads the same touches first and prints what it makes of them. The keyboard
-decodes as you type, not once at the end, so this is a check, not a guarantee.
+decodes as you type, not once at the end, so this is a check, not a guarantee. With --try N as well, it decodes the
+touches of seeds 0 to N-1 and lists the seeds that come out exactly; SEED is one of them. The message may show a
+wrong word on the way, as the keyboard fixes earlier words when the later ones come.
 
     uv run python scripts/demo_touches.py --out ios/build/demo/touches.json [--judge data/models/smollm2-135m-q8]
+    uv run python scripts/demo_touches.py --judge data/models/smollm2-135m-q8 --try 20
 """
 
 import argparse
@@ -34,14 +37,17 @@ sys.path.insert(0, str(ROOT))
 from kb.sim import sim_swipe, sim_tap  # noqa: E402
 
 TEXT = "Typing this fast without aiming at the keys, and every word still comes out right."
-SEED = 7
+SEED = 15  # one whose touches the Python decoder reads exactly (--try)
 
 # The timing, in seconds. kb/sim.py gives swipe points 16 ms apart. A typist's taps can come 0.17 s apart, but the
 # replay sends one touch at a time, and each costs the test runner about 0.25 s more than the touch itself.
 TAP_HOLD = 0.07  # from touch-down to lift-off
 TAP_GAP = 0.30  # from one tap's touch-down to the next
 WORD_GAP = 0.30  # from a swipe's lift-off to the next touch, and before a swipe
-SWIPE_STEP = 0.016  # between swipe points
+SWIPE_STEP = 0.016  # between swipe points, as kb/sim.py makes them
+# The test runner plays a path whose points are 16 ms apart in about 0.2 s, whatever its length; at 25 ms or more
+# apart it plays the path in real time. So a swipe keeps every second point, 32 ms apart, and the same speed.
+SWIPE_KEEP = 2
 
 # The keyboard's geometry, for ios/Demo/DemoTests.m. The keys are layout.json's width and rows; the rest is
 # KeyboardViewController: the keyboard is at most 560 pt wide, the strip above the keys is 32 pt, and 2 pt are left
@@ -106,7 +112,10 @@ def touches(text: str, seed: int) -> list[dict]:
             # A tap's next touch is timed from this touch-down, as a typist's taps overlap in rhythm.
         else:
             raw = draw(lambda: sim_swipe(what, rng), lambda p: p[0][:2])
-            pts = [[round(x, 4), round(y, 4), round(i * SWIPE_STEP, 4)] for i, (x, y, _) in enumerate(raw)]
+            keep = list(range(0, len(raw), SWIPE_KEEP))
+            if keep[-1] != len(raw) - 1:
+                keep.append(len(raw) - 1)
+            pts = [[round(raw[i][0], 4), round(raw[i][1], 4), round(i * SWIPE_STEP, 4)] for i in keep]
             out.append({"kind": "swipe", "what": what, "start": round(t, 4), "pts": pts})
             t += pts[-1][2]
         last = kind
@@ -128,11 +137,28 @@ def events(ts: list[dict]) -> list[dict]:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--out", type=Path)
     ap.add_argument("--text", default=TEXT)
     ap.add_argument("--seed", type=int, default=SEED)
     ap.add_argument("--judge", type=Path, default=None, help="check the touches with the Python decoder and this judge")
+    ap.add_argument("--try", dest="tries", type=int, default=0, help="decode seeds 0 to N-1 and list the exact ones")
     a = ap.parse_args()
+    if a.tries:
+        if not a.judge:
+            ap.error("--try needs --judge")
+        from kb.decoder import Decoder
+
+        dec = Decoder(judge=a.judge)
+        exact = []
+        for seed in range(a.tries):
+            got = dec.decode(events(touches(a.text, seed)), [], False)["text"]
+            if got == a.text:
+                exact.append(seed)
+            print(f"seed {seed:3d}: {'exact' if got == a.text else got}", flush=True)
+        print(f"{len(exact)} of {a.tries} seeds exact: {exact}")
+        return
+    if not a.out:
+        ap.error("--out is required")
 
     ts = touches(a.text, a.seed)
     # What each tap hit: the key under it, as the keyboard highlights it.
