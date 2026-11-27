@@ -7,6 +7,7 @@
 // the top of the keyboard on screen. The test finds the keyboard in Messages' element tree as the element of the
 // keyboard's width and height. The environment gives these values (xcodebuild passes TEST_RUNNER_X as X):
 //   DEMO_TOUCHES   the path of the touches file
+//   DEMO_THREAD    the start of a thread's name in Messages' list: open that thread first
 //   DEMO_DUMP=1    print Messages' element tree, and type nothing
 
 #import <XCTest/XCTest.h>
@@ -26,6 +27,14 @@
     XCUIApplication *messages = [[XCUIApplication alloc] initWithBundleIdentifier:@"com.apple.MobileSMS"];
     [messages activate];
     [NSThread sleepForTimeInterval:2.0];
+    NSString *thread = env[@"DEMO_THREAD"];
+    if (thread.length) {
+        NSPredicate *named = [NSPredicate predicateWithFormat:@"label BEGINSWITH %@", thread];
+        XCUIElement *row = [[messages.cells matchingPredicate:named] firstMatch];
+        XCTAssertTrue([row waitForExistenceWithTimeout:10], @"Messages lists no thread %@", thread);
+        [row tap];
+        [NSThread sleepForTimeInterval:1.5];  // the thread slides in
+    }
     if ([env[@"DEMO_DUMP"] isEqual:@"1"]) {
         NSLog(@"DEMO_TREE\n%@", messages.debugDescription);
         return;
@@ -79,9 +88,7 @@
     // One record per touch, sent one after another. A record plays all its paths at once, from their first point,
     // and a lift inside one path does not end the touch. The test runner takes one touch at a time, and each costs
     // it about 0.25 s more than the touch itself. So a touch goes at its planned time, or when the last one is done.
-    NSMutableArray<XCSynthesizedEventRecord *> *records = [NSMutableArray array];
-    NSMutableArray<NSNumber *> *starts = [NSMutableArray array];
-    for (NSDictionary *t in demo[@"touches"]) {
+    XCSynthesizedEventRecord * (^record)(NSDictionary *) = ^XCSynthesizedEventRecord *(NSDictionary *t) {
         NSArray *pts = t[@"pts"];
         XCSynthesizedEventRecord *r = [[XCSynthesizedEventRecord alloc] initWithName:t[@"what"]
                                                                interfaceOrientation:UIInterfaceOrientationPortrait];
@@ -91,7 +98,20 @@
         }
         [path liftUpAtOffset:[pts.lastObject[2] doubleValue]];
         [r addPointerEventPath:path];
-        [records addObject:r];
+        return r;
+    };
+    // The tap on the empty box above opened iOS's edit menu ("AutoFill") over it. A key press closes the menu, so
+    // a letter and delete go first, untimed, and leave the box empty again.
+    for (NSDictionary *t in demo[@"clear"]) {
+        NSError *err = nil;
+        XCTAssertTrue([record(t) synthesizeWithError:&err], @"the key %@ was not pressed: %@", t[@"what"], err);
+        [NSThread sleepForTimeInterval:0.5];
+    }
+    [NSThread sleepForTimeInterval:1.0];
+    NSMutableArray<XCSynthesizedEventRecord *> *records = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *starts = [NSMutableArray array];
+    for (NSDictionary *t in demo[@"touches"]) {
+        [records addObject:record(t)];
         [starts addObject:t[@"start"]];
     }
     double lead = 0.5;  // seconds before the first touch
@@ -103,13 +123,18 @@
         if (wait > 0) [NSThread sleepForTimeInterval:wait];
         late = MAX(late, -wait);
         NSError *err = nil;
+        double sent = NSDate.date.timeIntervalSince1970;
         XCTAssertTrue([records[k] synthesizeWithError:&err], @"touch %lu was not sent: %@", k, err);
+        NSLog(@"DEMO_TOUCH %lu %@ at %.3f s, %.3f s long, took %.3f s", k, demo[@"touches"][k][@"what"], sent - t0,
+              [[demo[@"touches"][k][@"pts"] lastObject][2] doubleValue], NSDate.date.timeIntervalSince1970 - sent);
     }
     NSLog(@"DEMO_REPLAY_END %.3f", NSDate.date.timeIntervalSince1970);
     NSLog(@"DEMO_LATE %.3f s at most", late);
 
     [NSThread sleepForTimeInterval:2.0];  // the last decode settles
     NSLog(@"DEMO_RESULT %@", field.value);
+    // The top of the message box at its tallest: scripts/demo.sh keeps only the screen from a little above it down.
+    NSLog(@"DEMO_BOX_TOP %.1f", field.frame.origin.y);
 }
 
 @end
