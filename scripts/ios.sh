@@ -65,6 +65,13 @@ if grep -q 'package: KBDecoder' ios/project.yml; then
   extra+=(SWIFT_OPTIMIZATION_LEVEL=-O GCC_OPTIMIZATION_LEVEL=3)  # the judge's C code too (ios/Judge)
 fi
 [ -n "$KB_USER_JUDGE" ] && extra+=("KB_USER_JUDGE=$KB_USER_JUDGE")
+# The commit that the build comes from, for the home screen and each log record. It is read through ios/, so that
+# a link to this script from another folder still names this repo's commit. "-dirty": the tree has changes that
+# are not committed.
+top=$(git -C ios rev-parse --show-toplevel)
+commit=$(git -C "$top" rev-parse --short=7 HEAD)
+[ -z "$(git -C "$top" status --porcelain)" ] || commit+=-dirty
+extra+=("KB_BUILD_COMMIT=$commit")
 xcodebuild -project ios/KeyboardLab.xcodeproj -scheme KeyboardLab -configuration "$config" -destination "$dest" \
   -derivedDataPath ios/build ${extra[@]+"${extra[@]}"} -quiet build
 # A Release bundle must name no server and no app group.

@@ -17,6 +17,16 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     private var height: NSLayoutConstraint?
     #if KB_DEV
     private let client = Client()  // the typing log: Debug build only
+    /// The public commit that this build came from, for each log record (KBBuildCommit, set by scripts/ios.sh). A
+    /// build that Xcode made alone leaves it empty.
+    private static let build = Bundle.main.object(forInfoDictionaryKey: "KBBuildCommit") as? String ?? ""
+
+    /// Queues one log record for the server, with the build's commit.
+    private func queue(_ rec: [String: Any]) {
+        var rec = rec
+        rec["build"] = Self.build
+        client.queue(json(rec))
+    }
     #endif
     private let stripH: CGFloat = 32
     // The middle of the strip's text, below the view's top. Sometimes the host draws a 17 pt cap with rounded corners
@@ -634,7 +644,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
             "ts": Date().timeIntervalSince1970,
         ]
         if let m = prevMsg { rec["prev"] = m }
-        client.queue(json(rec))
+        queue(rec)
         #endif
     }
 
@@ -660,7 +670,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
                 rec["prev_ms"] = Int(Date().timeIntervalSince(prevEnd) * 1000)
             }
             rec["ts"] = Date().timeIntervalSince1970
-            client.queue(json(rec))
+            queue(rec)
             // The copy for per-user learning, on the phone (LearnStore; the app trains on it).
             if sent && !Self.simulator { LearnStore.append(json(rec)) }
             if piecesFlagged { logFlag([msgID], on: true, extra: ["auto": true]) }  // a piece typed after the flag
@@ -769,7 +779,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
             "ts": Date().timeIntervalSince1970,
         ]
         rec.merge(extra) { _, new in new }
-        client.queue(json(rec))
+        queue(rec)
         if !Self.simulator { LearnStore.append(json(rec)) }
     }
 
@@ -995,7 +1005,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         }
         if let span { rec["text"] = span.text ?? "" }
         rec["ts"] = Date().timeIntervalSince1970
-        client.queue(json(rec))
+        queue(rec)
         #endif
     }
 
@@ -1100,7 +1110,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
                 rec["swipes"] = got.reply.swipes ?? []
                 rec["kind"] = "decode"
                 rec["ts"] = Date().timeIntervalSince1970
-                self.client.queue(self.json(rec))
+                self.queue(rec)
                 #endif
             } catch let stopped as LocalDecoder.Stopped {
                 #if KB_DEV
@@ -1109,7 +1119,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
                 rec.merge(stopped.extra) { _, new in new }
                 rec["kind"] = "decode"
                 rec["ts"] = Date().timeIntervalSince1970
-                self.client.queue(self.json(rec))
+                self.queue(rec)
                 #else
                 _ = stopped
                 #endif

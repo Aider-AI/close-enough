@@ -20,6 +20,9 @@ settings:
     SWIFT_VERSION: "5.0"
     MARKETING_VERSION: "0.1"
     CURRENT_PROJECT_VERSION: "1"
+    # The public commit that the build comes from, with "-dirty" for changes not yet committed. scripts/ios.sh sets
+    # it. The home screen shows it, and the Debug keyboard puts it in each log record.
+    KB_BUILD_COMMIT: ""
     TARGETED_DEVICE_FAMILY: "1"
     # This Mac has Apple silicon, and llama.cpp (scripts/build_llama.sh) is built for arm64 only.
     EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
@@ -84,6 +87,7 @@ targets:
         CFBundleDisplayName: $(KB_DISPLAY_NAME)
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        KBBuildCommit: $(KB_BUILD_COMMIT)
         KBServerURL: $(KB_SERVER_URL)
         KBAppGroup: $(KB_APP_GROUP)
         ITSAppUsesNonExemptEncryption: false

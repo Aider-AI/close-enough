@@ -24,6 +24,8 @@ server that takes the typing log. The Release build asks for nothing. (No apostr
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>KBBuildCommit</key>
+	<string>$(KB_BUILD_COMMIT)</string>
 #if KB_DEV
 	<key>KBServerURL</key>
 	<string>$(KB_SERVER_URL)</string>

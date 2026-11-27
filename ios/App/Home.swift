@@ -225,7 +225,8 @@ struct HomeView: View {
         let info = Bundle.main.infoDictionary
         let v = info?["CFBundleShortVersionString"] as? String ?? "?"
         let b = info?["CFBundleVersion"] as? String ?? "?"
-        return "Version \(v) (\(b))"
+        let c = info?["KBBuildCommit"] as? String ?? ""
+        return "Version \(v) (\(b))" + (c.isEmpty ? "" : ", commit \(c)")
     }
 
     private func openSettings() {
