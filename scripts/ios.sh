@@ -13,13 +13,20 @@
 # - KB_BUNDLE_ID_PREFIX: the start of the bundle IDs, for a phone (a Simulator build uses local.closeenough);
 # - KB_SERVER_URL: the Debug build's log server (empty: http://127.0.0.1:8000);
 # - KB_USER_JUDGE=required: a Debug build without your own judge in data/phone/ is an error, not a warning.
+# --demo also builds the README demo's UI test (ios/Demo), for scripts/demo.sh: `scripts/ios.sh sim --release --demo`.
 # The products go to ios/build/Build/Products/<Debug or Release>-<iphonesimulator or iphoneos>.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 config=Debug
+scheme=KeyboardLab
+action=build
 args=()
 for a in "$@"; do
-  if [ "$a" = --release ]; then config=Release; else args+=("$a"); fi
+  case "$a" in
+    --release) config=Release ;;
+    --demo) scheme=KeyboardLabDemo; action=build-for-testing ;;
+    *) args+=("$a") ;;
+  esac
 done
 set -- ${args[@]+"${args[@]}"}
 for k in APPLE_TEAM_ID KB_BUNDLE_ID_PREFIX KB_SERVER_URL KB_USER_JUDGE; do
@@ -72,8 +79,8 @@ top=$(git -C ios rev-parse --show-toplevel)
 commit=$(git -C "$top" rev-parse --short=7 HEAD)
 [ -z "$(git -C "$top" status --porcelain)" ] || commit+=-dirty
 extra+=("KB_BUILD_COMMIT=$commit")
-xcodebuild -project ios/KeyboardLab.xcodeproj -scheme KeyboardLab -configuration "$config" -destination "$dest" \
-  -derivedDataPath ios/build ${extra[@]+"${extra[@]}"} -quiet build
+xcodebuild -project ios/KeyboardLab.xcodeproj -scheme "$scheme" -configuration "$config" -destination "$dest" \
+  -derivedDataPath ios/build ${extra[@]+"${extra[@]}"} -quiet "$action"
 # A Release bundle must name no server and no app group.
 if [ "$config" = Release ]; then
   products="ios/build/Build/Products/Release-$sdk"

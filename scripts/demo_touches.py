@@ -1,0 +1,167 @@
+"""Make the scripted touches of the README's demo: sloppy taps and swipes that type one message.
+
+The touches come from kb/sim.py, the repo's rough simulator, with its default spread and a fixed seed. Words of
+three letters or fewer are tapped, longer words are swiped, and the comma and the full stop are taps. A swipe
+brings its own space, so a space tap goes only between a tapped word and the next tapped word, and after a comma.
+
+The simulator knows only the letter keys. On the real keyboard a touch on shift, delete, 123 or return presses that
+key, and a touch below or above the keys is lost. So a tap must land on a letter or punctuation key, and a swipe must
+begin on one; the simulator draws again until it does. A tap may still land on the wrong letter.
+
+The output is in key units (x in key widths, y in rows, as kb/layout.json), with times in seconds from the first
+touch. ios/Demo/DemoTests.m turns the units into screen points from where the keyboard sits on screen, and replays
+the touches into the Simulator. scripts/demo.sh runs the whole recording.
+
+With --judge, the Python decoder reads the same touches first and prints what it makes of them. The keyboard
+decodes as you type, not once at the end, so this is a check, not a guarantee.
+
+    uv run python scripts/demo_touches.py --out ios/build/demo/touches.json [--judge data/models/smollm2-135m-q8]
+"""
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from kb.sim import sim_swipe, sim_tap  # noqa: E402
+
+TEXT = "Typing this fast without aiming at the keys, and every word still comes out right."
+SEED = 7
+
+# The timing, in seconds. kb/sim.py gives swipe points 16 ms apart. A typist's taps can come 0.17 s apart, but the
+# replay sends one touch at a time, and each costs the test runner about 0.25 s more than the touch itself.
+TAP_HOLD = 0.07  # from touch-down to lift-off
+TAP_GAP = 0.30  # from one tap's touch-down to the next
+WORD_GAP = 0.30  # from a swipe's lift-off to the next touch, and before a swipe
+SWIPE_STEP = 0.016  # between swipe points
+
+# The keyboard's geometry, for ios/Demo/DemoTests.m. The keys are layout.json's width and rows; the rest is
+# KeyboardViewController: the keyboard is at most 560 pt wide, the strip above the keys is 32 pt, and 2 pt are left
+# below them.
+KEYBOARD = {"max_width": 560, "strip": 32, "bottom": 2}
+
+
+LAYOUT = json.loads((ROOT / "kb" / "layout.json").read_text())
+
+
+def key_at(x: float, y: float) -> dict | None:
+    """The key of the abc layer under the point, as the keyboard finds it, or None off the keys."""
+    for k in LAYOUT["layers"]["abc"]:
+        if k["x"] <= x < k["x"] + k["w"] and k["y"] <= y < k["y"] + k["h"]:
+            return k
+    return None
+
+
+def on_char(x: float, y: float) -> bool:
+    k = key_at(x, y)
+    return k is not None and k["kind"] == "char"
+
+
+def draw(make, first, tries: int = 50):
+    """make() again until its first point is on a letter or punctuation key."""
+    for _ in range(tries):
+        pts = make()
+        if on_char(*first(pts)):
+            return pts
+    raise SystemExit("no touch on a character key in 50 draws")
+
+
+def plan(text: str) -> list[tuple[str, str]]:
+    """The touches that type `text`, as (kind, what): ("swipe", word), ("tap", one character)."""
+    tokens = re.findall(r"[A-Za-z]+|[,.]", text)
+    out = []
+    for i, tok in enumerate(tokens):
+        nxt = tokens[i + 1] if i + 1 < len(tokens) else None
+        if tok in ",.":
+            out.append(("tap", tok))
+            if tok == "," and nxt:
+                out.append(("tap", " "))
+        elif len(tok) > 3:
+            out.append(("swipe", tok.lower()))
+        else:
+            out += [("tap", c) for c in tok.lower()]
+            if nxt and nxt.isalpha() and len(nxt) <= 3:
+                out.append(("tap", " "))
+    return out
+
+
+def touches(text: str, seed: int) -> list[dict]:
+    rng = np.random.default_rng(seed)
+    out, t, last = [], 0.0, None
+    for kind, what in plan(text):
+        if last is not None:
+            t += TAP_GAP if kind == "tap" and last == "tap" else WORD_GAP
+        if kind == "tap":
+            x, y, _ = draw(lambda: sim_tap(what, rng), lambda p: p[0][:2])[0]
+            pts = [[round(x, 4), round(y, 4), 0.0], [round(x, 4), round(y, 4), TAP_HOLD]]
+            out.append({"kind": "tap", "what": what, "start": round(t, 4), "pts": pts})
+            # A tap's next touch is timed from this touch-down, as a typist's taps overlap in rhythm.
+        else:
+            raw = draw(lambda: sim_swipe(what, rng), lambda p: p[0][:2])
+            pts = [[round(x, 4), round(y, 4), round(i * SWIPE_STEP, 4)] for i, (x, y, _) in enumerate(raw)]
+            out.append({"kind": "swipe", "what": what, "start": round(t, 4), "pts": pts})
+            t += pts[-1][2]
+        last = kind
+    return out
+
+
+def events(ts: list[dict]) -> list[dict]:
+    """The touches as the decoder's events: a tap is its touch-down point, a swipe its path; times in ms."""
+    ev = []
+    for tc in ts:
+        t0 = 1000 * tc["start"]
+        if tc["kind"] == "tap":
+            x, y, _ = tc["pts"][0]
+            ev.append({"type": "tap", "layer": "abc", "pts": [[x, y, t0]]})
+        else:
+            ev.append({"type": "swipe", "layer": "abc", "pts": [[x, y, t0 + 1000 * dt] for x, y, dt in tc["pts"]]})
+    return ev
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--text", default=TEXT)
+    ap.add_argument("--seed", type=int, default=SEED)
+    ap.add_argument("--judge", type=Path, default=None, help="check the touches with the Python decoder and this judge")
+    a = ap.parse_args()
+
+    ts = touches(a.text, a.seed)
+    # What each tap hit: the key under it, as the keyboard highlights it.
+    for tc in ts:
+        if tc["kind"] == "tap":
+            tc["hit"] = key_at(*tc["pts"][0][:2])["c"]
+    missed = [tc for tc in ts if tc["kind"] == "tap" and tc["hit"] != tc["what"]]
+    end = ts[-1]["start"] + ts[-1]["pts"][-1][2]
+    commit = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short=7", "HEAD"], capture_output=True, text=True).stdout.strip()
+    keyboard = {"width": LAYOUT["width"], "rows": LAYOUT["rows"], "row_aspect": LAYOUT["row_aspect"], **KEYBOARD}
+    rec = {
+        "text": a.text, "seed": a.seed, "made": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "commit": commit,
+        "duration": round(end, 3), "keyboard": keyboard, "touches": ts,
+    }
+    print(f"{len(ts)} touches over {end:.1f} s: {sum(t['kind'] == 'swipe' for t in ts)} swipes, "
+          f"{sum(t['kind'] == 'tap' for t in ts)} taps, {len(missed)} taps on another key: "
+          + " ".join(f"{t['what']!r}->{t['hit']!r}" for t in missed))
+    if a.judge:
+        from kb.decoder import Decoder
+
+        out = Decoder(judge=a.judge).decode(events(ts), [], False)
+        rec["python_decode"] = out["text"]
+        print("decoded:", out["text"])
+        print("wanted: ", a.text)
+        print("match" if out["text"] == a.text else "DIFFERENT")
+    a.out.parent.mkdir(parents=True, exist_ok=True)
+    a.out.write_text(json.dumps(rec, indent=1))
+    print("wrote", a.out)
+
+
+if __name__ == "__main__":
+    main()
