@@ -38,7 +38,7 @@ thread="+1 (888) 555-1212"
 # The WebP shows only the message box and the keyboard: the screen from this many points above the box, at its
 # tallest, down. The thread's title and the status bar above are cut off.
 above_box=16
-# The card's corners copy the keyboard's bottom corners. On an iPhone 17 under iOS 26 these are circles of 57.6 pt,
+# The card's corners copy the keyboard's bottom corners. On an iPhone 17 under iOS 27.2 these are circles of 57.6 pt,
 # measured on a recording: a circle fits the keyboard's edge there to 0.4 px at 600 px wide.
 corner=57.6
 border=2   # pixels of the card's grey border, in the WebP
@@ -104,8 +104,11 @@ scale = $width / $raw_w
 print(top, 2 * round(($raw_h - top) * scale / 2), round(3 * $corner * scale, 2))")"
 
 # Cut in time, crop, scale, and put each frame on the card; then one PNG per frame, and img2webp joins them.
+# The recording's decode times run seconds behind its display times (8 s in one recording). When ffmpeg's decoder
+# sees display times out of order, it may switch to the decode times, and every later frame then plays that much
+# early. igndts drops the decode times, so the display times always win.
 mkdir -p "$work/frames"
-ffmpeg -loglevel error -ss "$ss" -t "$dur" -i "$work/raw.mov" \
+ffmpeg -loglevel error -fflags +igndts -ss "$ss" -t "$dur" -i "$work/raw.mov" \
   -vf "crop=iw:ih-$top:0:$top,fps=$fps,scale=$width:$height:flags=lanczos" -f rawvideo -pix_fmt rgb24 - |
   uv run python scripts/demo_card.py --size "${width}x$height" --radius "$radius" --border "$border" |
   ffmpeg -loglevel error -f rawvideo -pix_fmt rgba -s "${width}x$height" -r "$fps" -i - "$work/frames/%04d.png"

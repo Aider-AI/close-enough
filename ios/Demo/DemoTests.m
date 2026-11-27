@@ -88,9 +88,7 @@
     // One record per touch, sent one after another. A record plays all its paths at once, from their first point,
     // and a lift inside one path does not end the touch. The test runner takes one touch at a time, and each costs
     // it about 0.25 s more than the touch itself. So a touch goes at its planned time, or when the last one is done.
-    NSMutableArray<XCSynthesizedEventRecord *> *records = [NSMutableArray array];
-    NSMutableArray<NSNumber *> *starts = [NSMutableArray array];
-    for (NSDictionary *t in demo[@"touches"]) {
+    XCSynthesizedEventRecord * (^record)(NSDictionary *) = ^XCSynthesizedEventRecord *(NSDictionary *t) {
         NSArray *pts = t[@"pts"];
         XCSynthesizedEventRecord *r = [[XCSynthesizedEventRecord alloc] initWithName:t[@"what"]
                                                                interfaceOrientation:UIInterfaceOrientationPortrait];
@@ -100,7 +98,20 @@
         }
         [path liftUpAtOffset:[pts.lastObject[2] doubleValue]];
         [r addPointerEventPath:path];
-        [records addObject:r];
+        return r;
+    };
+    // The tap on the empty box above opened iOS's edit menu ("AutoFill") over it. A key press closes the menu, so
+    // a letter and delete go first, untimed, and leave the box empty again.
+    for (NSDictionary *t in demo[@"clear"]) {
+        NSError *err = nil;
+        XCTAssertTrue([record(t) synthesizeWithError:&err], @"the key %@ was not pressed: %@", t[@"what"], err);
+        [NSThread sleepForTimeInterval:0.5];
+    }
+    [NSThread sleepForTimeInterval:1.0];
+    NSMutableArray<XCSynthesizedEventRecord *> *records = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *starts = [NSMutableArray array];
+    for (NSDictionary *t in demo[@"touches"]) {
+        [records addObject:record(t)];
         [starts addObject:t[@"start"]];
     }
     double lead = 0.5;  // seconds before the first touch

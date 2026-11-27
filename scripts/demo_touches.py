@@ -127,6 +127,13 @@ def touches(text: str, seed: int) -> list[dict]:
     return out
 
 
+def key_tap(c: str) -> dict:
+    """A tap on the middle of the abc layer's key `c`."""
+    k = next(k for k in LAYOUT["layers"]["abc"] if k["c"] == c)
+    x, y = k["x"] + k["w"] / 2, k["y"] + k["h"] / 2
+    return {"kind": "tap", "what": c, "start": 0.0, "pts": [[x, y, 0.0], [x, y, TAP_HOLD]]}
+
+
 def events(ts: list[dict]) -> list[dict]:
     """The touches as the decoder's events: a tap is its touch-down point, a swipe its path; times in ms."""
     ev = []
@@ -177,6 +184,9 @@ def main():
     rec = {
         "text": a.text, "seed": a.seed, "made": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "commit": commit,
         "duration": round(end, 3), "keyboard": keyboard, "touches": ts,
+        # Sent before the timed touches, outside the WebP: a letter, then delete. The test's tap on the empty message
+        # box opens iOS's edit menu ("AutoFill") above it, and a key press closes the menu.
+        "clear": [key_tap("x"), key_tap("bksp")],
     }
     print(f"{len(ts)} touches over {end:.1f} s: {sum(t['kind'] == 'swipe' for t in ts)} swipes, "
           f"{sum(t['kind'] == 'tap' for t in ts)} taps, {len(missed)} taps on another key: "
