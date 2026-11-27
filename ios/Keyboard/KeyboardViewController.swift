@@ -311,7 +311,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     override func textDidChange(_ textInput: (any UITextInput)?) {
         super.textDidChange(textInput)
         #if KB_DEV
-        if shownNow && docID() != fieldDoc { logField("switch") }  // the app moved the input to another field
+        defer { checkField() }  // after the message's end below, so that the old field's piece is logged first
         #endif
         keys.returnLabel = returnLabel()
         noteEdit()
@@ -333,6 +333,9 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         idle?.cancel()  // a finger is down, so the message is not finished: no exact decode yet
         closeForCursor()
         if !events.isEmpty && !fieldMatches() { endMessage("moved") }
+        #if KB_DEV
+        checkField()
+        #endif
         logEdit()  // the edits before this touch go to the log before its message
         if events.isEmpty { startMessage() }
         let e = TouchEvent(id: nextID, layer: layer, pts: [point])
@@ -684,8 +687,33 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         ])
     }
 
-    /// The id of the text input, short as a message id is. iOS gives a new one for a new text input.
-    private func docID() -> String { String(textDocumentProxy.documentIdentifier.uuidString.prefix(8)).lowercased() }
+    /// Called when the text changes and at each touch. If the app moved the input to another field while the
+    /// keyboard is up, it logs a "switch" and empties the flag's pieces, as a hide of the keyboard does. Without
+    /// this, a flag tapped in one field went on to the next message sent in another field. The message being typed
+    /// does not end here: fieldMatches decides that, as before, in case an app gives a new id with no new field.
+    private func checkField() {
+        let doc = docID()
+        guard shownNow && !doc.isEmpty && doc != fieldDoc else { return }
+        // For about 15 ms after a tap on another field, iOS gives no id and default traits (seen in Contacts). A
+        // message that began then gets the field's values now.
+        if !events.isEmpty && msgDoc.isEmpty {
+            msgDoc = doc
+            msgTraits = traits()
+        }
+        pieces = []
+        piecesFlagged = false
+        logField("switch")
+    }
+
+    /// The id of the text input, short as a message id is, or "" when iOS gives none. Swift declares
+    /// documentIdentifier as never nil, but iOS returns nil while the input moves to another field (seen in
+    /// Contacts), and the conversion to UUID then traps. So this reads the Objective-C object, which can be nil.
+    private func docID() -> String {
+        let get = #selector(getter: UITextDocumentProxy.documentIdentifier)
+        guard let p = textDocumentProxy as? NSObject, p.responds(to: get),
+              let id = p.perform(get)?.takeUnretainedValue() as? NSUUID else { return "" }
+        return String(id.uuidString.prefix(8)).lowercased()
+    }
 
     /// The field's traits, as the app set them. A trait that the app does not give is left out.
     private func traits() -> [String: String] {
