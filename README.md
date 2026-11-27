@@ -7,7 +7,7 @@ letters are, and the keyboard works out the text you meant. It decodes the whole
 time.
 It runs entirely on the phone, keeping all of your typing fully private.
 
-This is a personal project in active development. It is not on the App Store yet, it handles English only, and
+This is a beta project in active development. It is not on the App Store yet, it handles English only, and
 the build scripts assume an Apple silicon Mac.
 
 <br clear="right">
@@ -43,9 +43,13 @@ keyboard extension, and its `kbcheck` tool checks each part against the Python v
 
 ## Building
 
-The same code builds two keyboards. Release is the one for other people. It has no network code and keeps no
-log, and its privacy policy is [docs/privacy.md](docs/privacy.md). Debug is a developer build that sends everything
-you type to a server you run. [docs/building.md](docs/building.md) explains both and how to build them.
+The same code builds a "release" and "debug" version.
+The release version has no network code and keeps no
+log, and its privacy policy is [docs/privacy.md](docs/privacy.md). 
+The debug version is a developer build that sends everything
+you type to a server you run. 
+See [docs/building.md](docs/building.md) for information on how to build
+both versions.
 
 ## Layout
 
