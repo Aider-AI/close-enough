@@ -10,7 +10,7 @@ The animation replays scripted, deliberately sloppy touches in the iOS Simulator
 the touches read literally, and the message box shows what the keyboard decoded.
 
 This is a personal project in active development. It is not on the App Store yet, it handles English only, and
-the build scripts assume an Apple silicon Mac. To build it yourself, see [docs/building.md](docs/building.md).
+the build scripts assume an Apple silicon Mac.
 
 <br clear="right">
 
@@ -46,21 +46,11 @@ keyboard extension, and its `kbcheck` tool checks each part against the Python v
 In the author's own measurements, the phone's decoder makes about 4.5% word errors (±0.4) on FUTO's swiped test
 sentences, and about 2.6% (±0.6) on 70 of the author's own sent messages.
 
-## Two builds
+## Building
 
-The project builds two configurations of the same code, and they behave very differently.
-
-**Release** is the keyboard for other people. It has no network code at all (the networking is compiled out, not
-switched off), it does not ask for Full Access, and it keeps no log. Its privacy policy is
-[docs/privacy.md](docs/privacy.md).
-
-**Debug** is a developer build. It asks for Full Access and sends a detailed typing log to a server that you run:
-every touch, every decode, the text around the cursor and any selected text, the final text of each message you
-send, your edits and fixes, an id and the traits of each text field you type in (keyboard type, return key,
-content type), and timing and device details. Only install it on your own phone, and only point it at a server you
-control. The log is what makes it possible to measure the decoder on real typing and to train a per-user judge.
-The Debug build also has "Train now", which fine-tunes a LoRA adapter for the judge on the phone from your own
-messages (`ios/App/Learner.swift`, `ios/Trainer/`).
+The same code builds two keyboards. Release is the one for other people. It has no network code and keeps no
+log, and its privacy policy is [docs/privacy.md](docs/privacy.md). Debug is a developer build that sends everything
+you type to a server you run. [docs/building.md](docs/building.md) explains both and how to build them.
 
 ## Layout
 

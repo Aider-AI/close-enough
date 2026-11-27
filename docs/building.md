@@ -1,5 +1,23 @@
 # Building Close Enough
 
+## Two builds
+
+The project builds two configurations of the same code, and they behave very differently.
+
+**Release** is the keyboard for other people. It has no network code at all (the networking is compiled out, not
+switched off), it does not ask for Full Access, and it keeps no log. Its privacy policy is
+[privacy.md](privacy.md).
+
+**Debug** is a developer build. It asks for Full Access and sends a detailed typing log to a server that you run:
+every touch, every decode, the text around the cursor and any selected text, the final text of each message you
+send, your edits and fixes, an id and the traits of each text field you type in (keyboard type, return key,
+content type), and timing and device details. Only install it on your own phone, and only point it at a server you
+control. The log is what makes it possible to measure the decoder on real typing and to train a per-user judge.
+The Debug build also has "Train now", which fine-tunes a LoRA adapter for the judge on the phone from your own
+messages (`ios/App/Learner.swift`, `ios/Trainer/`).
+
+## Build steps
+
 You need macOS on Apple silicon, Xcode with the iOS 27 SDK, [XcodeGen](https://github.com/yonaskolb/XcodeGen) and
 [uv](https://docs.astral.sh/uv/).
 
