@@ -1,0 +1,87 @@
+"""Parity cases for the Swift decoder (ios/Decoder, Search.swift): the phone's logged messages, request by request,
+with the text that kb/decoder.py gives with the llama.cpp judge, and every piece of text that the judge tokenized.
+
+  uv run python scripts/dump_decode_cases.py --judge data/models/smollm2-135m-q8 data/phone/decode-cases-sends.json \
+      [--messages 60]
+
+{"tokens": {text: ids}, "prompts": {text: ids}, "messages": [{"touches", "swipes", "requests": [
+    {"ev", "final", "before", "context", "text", "held", "passes", "ms"}]}]}
+"ev" holds a request's live touches as indices into "touches"; a swipe carries "sw", an index into "swipes" (the
+reader's candidates). The cases are the user's typing, so the name must contain "sends".
+"""
+
+import argparse
+import json
+import random
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
+from replay_typing import messages  # noqa: E402
+
+from kb.decoder import Decoder  # noqa: E402
+
+KEEP = ("type", "pts", "layer", "shift", "typed", "t")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("out", type=Path)
+    ap.add_argument("--judge", type=Path, required=True)
+    ap.add_argument("--messages", type=int, default=60)
+    ap.add_argument("--seed", type=int, default=2)
+    a = ap.parse_args()
+    if "sends" not in a.out.name:
+        sys.exit("the cases come from the user's typing: the name must contain 'sends'")
+    dec = Decoder(judge=a.judge)
+    J = dec.judge
+    toks, prompts = {}, {}
+    plain = J.tokens
+
+    def tokens(chunk):
+        ids = plain(chunk)
+        toks[chunk] = list(ids)
+        return ids
+
+    J.tokens = tokens
+    msgs = list(messages([]))
+    random.Random(a.seed).shuffle(msgs)
+    out = []
+    for k, m in enumerate(msgs[: a.messages]):
+        touches, ids, swipes, sw, reqs = [], {}, [], {}, []
+        for r in m:
+            live = []
+            for e in r["events"]:
+                if e.get("deleted"):
+                    continue
+                e = {f: e[f] for f in KEEP if f in e}
+                if e["type"] == "swipe":
+                    key = json.dumps(e["pts"])
+                    if key not in sw:
+                        cands, spelled = dec.reader.candidates(e["pts"], top=dec.cfg["top_swipe"])
+                        sw[key] = len(swipes)
+                        swipes.append({"cands": [[w, float(v)] for w, v in cands], "spelled": spelled})
+                    e["sw"] = sw[key]
+                key = json.dumps(e, sort_keys=True)
+                if key not in ids:
+                    ids[key] = len(touches)
+                    touches.append(e)
+                live.append(ids[key])
+            ctx, before = r.get("context") or [], r.get("before", "")
+            res = dec.decode(r["events"], ctx, bool(r.get("shorthand")), session=f"case-{k}", final=bool(r.get("final")),
+                             before=before)
+            prompts[J.prompt_text] = list(J.prompt_ids)
+            reqs.append({"ev": live, "final": bool(r.get("final")), "before": before, "context": ctx,
+                         "shorthand": bool(r.get("shorthand")), "text": res["text"], "held": res["held"],
+                         "passes": res["passes"], "ms": res["ms"]})
+        out.append({"touches": touches, "swipes": swipes, "requests": reqs})
+    a.out.write_text(json.dumps({"tokens": toks, "prompts": prompts, "messages": out}))
+    n = sum(len(m["requests"]) for m in out)
+    print(f"{a.out}: {len(out)} messages, {n} requests, {len(toks)} pieces of text, {len(prompts)} prompts, "
+          f"{sum(r['shorthand'] for m in out for r in m['requests'])} requests with shorthand")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,4 @@
+#!/bin/sh
+# Stops a commit that would publish your typing or a private value from .env (scripts/leak_scan.py).
+# Turn on once per clone: git config core.hooksPath scripts/hooks
+cd "$(git rev-parse --show-toplevel)" && exec python3 scripts/leak_scan.py --staged

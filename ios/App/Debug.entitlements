@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- The folder that the host app and the keyboard share (ios/Shared/LearnStore.swift): the keyboard's sends and
+	     the adapter that the app trains. Debug build only. -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>$(KB_APP_GROUP)</string>
+	</array>
+</dict>
+</plist>

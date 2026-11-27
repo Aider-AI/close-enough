@@ -1,0 +1,27 @@
+# Your own data, models and settings. data/log/ holds the Debug build's typing log: every message you typed.
+.env
+.env.*
+!.env.example
+data/
+models/
+runs/
+# The Python environment (uv sync).
+.venv/
+__pycache__/
+.tmp.codex/
+# What the tools make: XcodeGen's project, the builds, and llama.cpp's checkout (scripts/build_llama.sh).
+ios/*.xcodeproj/
+ios/Generated/
+ios/build/
+ios/Decoder/.build/
+ios/Trainer/.build/
+ios/Trainer/.build-xcode/
+ios/Trainer/.swiftpm/
+ios/Trainer/.build-xcode-dev/
+vendor/
+# Saved runs (scripts/eval_real.py --out and others). In a checkout with a private lab, results is a link to
+# lab/results.
+/results
+# A private repo of your own notes, if you keep one here, and the agent instructions that load it.
+/lab
+CLAUDE.local.md

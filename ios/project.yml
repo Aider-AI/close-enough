@@ -1,0 +1,194 @@
+# XcodeGen spec: the host app and the keyboard extension.
+# scripts/ios.sh makes KeyboardLab.xcodeproj from this file and builds it. The .xcodeproj, Generated/ and build/
+# are made by the tools and are not in git.
+#
+# Two configurations:
+# - Debug: the developer's own build (`scripts/ios.sh sim|device`). scripts/ios.sh optimizes it all the same. The
+#   Swift flag KB_DEV is on: the keyboard asks for Full Access, and sends its typing log and decode times to the
+#   server (kb/server.py).
+# - Release: the build for other people (`scripts/ios.sh ... --release`). It has no network code, asks for no Full
+#   Access and logs nothing.
+# Both builds decode on the phone alone. Neither asks a server to decode.
+# The two have different bundle IDs, so both can be on one phone.
+name: KeyboardLab
+options:
+  deploymentTarget:
+    iOS: "27.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1"
+    # This Mac has Apple silicon, and llama.cpp (scripts/build_llama.sh) is built for arm64 only.
+    EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
+    CODE_SIGN_STYLE: Automatic
+    # The signing team, from APPLE_TEAM_ID (scripts/ios.sh reads it from .env). Simulator builds need none.
+    DEVELOPMENT_TEAM: ${APPLE_TEAM_ID}
+  configs:
+    Debug:
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG KB_DEV
+      # The bundle-ID prefix is KB_BUNDLE_ID_PREFIX in .env (scripts/ios.sh). Bundle IDs are unique at Apple, so each
+      # developer who builds for a phone needs a prefix of their own.
+      BUNDLE_ID_PREFIX: ${KB_BUNDLE_ID_PREFIX}
+      KB_DISPLAY_NAME: Close Enough Dev
+      # The server that takes the typing log (kb/server.py): KB_SERVER_URL in .env (scripts/ios.sh). With no value,
+      # the client uses http://127.0.0.1:8000, which is the Mac in the Simulator. A phone can reach a Mac through
+      # `tailscale serve 8000`, for example.
+      KB_SERVER_URL: ${KB_ENV_SERVER_URL}
+      # The app group that the app and the keyboard share, for per-user learning.
+      KB_APP_GROUP: group.$(BUNDLE_ID_PREFIX).KeyboardLab
+    Release:
+      BUNDLE_ID_PREFIX: ${KB_BUNDLE_ID_PREFIX}.store
+      # Empty, so that no value from the environment reaches a Release bundle (scripts/ios.sh checks it).
+      KB_SERVER_URL: ""
+      KB_APP_GROUP: ""
+      KB_DISPLAY_NAME: Close Enough
+packages:
+  KBDecoder:
+    path: Decoder
+  # The trainer of the user's adapter (MLX Swift; Learner.swift, Debug only).
+  KBTrain:
+    path: Trainer
+targets:
+  KeyboardLab:
+    type: application
+    platform: iOS
+    sources:
+      - App
+      - Shared
+      # The judge on llama.cpp, as in the keyboard: the app tokenizes the sends and replays them through the decoder
+      # to test a new adapter (Learner.swift, Debug only). The decoder's files are the keyboard's.
+      - Judge
+      - path: Decoder/Sources/KBJudge/LlamaJudge.swift
+    dependencies:
+      - target: KeyboardLabKeys
+      - sdk: Accelerate.framework
+      - package: KBDecoder
+      - package: KBTrain
+        product: KBTrain
+    # The base judge's weights for the trainer (data/models/smollm2-135m, bf16, 269 MB): Debug only.
+    postBuildScripts:
+      - name: The trainer's weights
+        basedOnDependencyAnalysis: false
+        script: |
+          res="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
+          rm -f "$res/model.safetensors"
+          if [ "$CONFIGURATION" = Debug ]; then
+            cp "$SRCROOT/../data/models/smollm2-135m/model.safetensors" "$res/model.safetensors"
+          fi
+    info:
+      path: Generated/App-Info.plist
+      properties:
+        CFBundleDisplayName: $(KB_DISPLAY_NAME)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        KBServerURL: $(KB_SERVER_URL)
+        KBAppGroup: $(KB_APP_GROUP)
+        ITSAppUsesNonExemptEncryption: false
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(BUNDLE_ID_PREFIX).KeyboardLab
+        # App/Assets.xcassets: light, dark and tinted 1024 px icons, drawn by scripts/make_icon.sh.
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # The icon's teal (light mode) and mint (dark mode), for the app's buttons and links (Home.swift).
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        SWIFT_OBJC_BRIDGING_HEADER: Judge/llama_judge.h
+        HEADER_SEARCH_PATHS: ["$(SRCROOT)/../vendor/llama.cpp/include", "$(SRCROOT)/../vendor/llama.cpp/ggml/include"]
+        LIBRARY_SEARCH_PATHS: $(SRCROOT)/../vendor/build/$(PLATFORM_NAME)
+        OTHER_LDFLAGS: ["-lllama", "-lc++"]
+        # The weights' script writes into the bundle a file that no phase declares.
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+      configs:
+        # The app group that the app shares with the keyboard, for per-user learning (Debug only).
+        Debug:
+          CODE_SIGN_ENTITLEMENTS: App/Debug.entitlements
+  KeyboardLabKeys:
+    type: app-extension
+    platform: iOS
+    sources:
+      - Keyboard
+      - Shared
+      - path: ../kb/layout.json
+        buildPhase: resources
+      # The decoder on the phone: the judge's C code, the Swift judge, the Swift decoder's package and its files
+      # (scripts/export_lexicon.py, export_reader.py, dump_lattice_cases.py --case-forms; the 8-bit judge,
+      # data/phone/judge.gguf), and llama.cpp (scripts/build_llama.sh).
+      - Judge
+      - path: Decoder/Sources/KBJudge/LlamaJudge.swift
+      - path: ../data/phone/judge.gguf
+        buildPhase: resources
+      - path: ../data/phone/lexicon.bin
+        buildPhase: resources
+      - path: ../data/phone/skeleton.bin
+        buildPhase: resources
+      - path: ../data/phone/reader.bin
+        buildPhase: resources
+      - path: ../data/phone/case_forms.tsv
+        buildPhase: resources
+      # The probes (ios/Probe/) are not in this build. Probe/Bench.swift, the judge timing, ran in the host app.
+    # The Debug build carries your own judge if you have one. With data/phone/judge-user-lora.gguf, it is the shared
+    # 8-bit judge plus that LoRA adapter; else data/phone/judge-user.gguf, a judge with the LoRA merged in; else the
+    # base judge, with a warning. KB_USER_JUDGE=required in .env makes a missing judge an error. The Release build
+    # keeps data/phone/judge.gguf and no adapter. judge.id names the judge in the bundle for the typing log.
+    postBuildScripts:
+      - name: The judge for this configuration
+        basedOnDependencyAnalysis: false
+        script: |
+          res="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
+          data="$SRCROOT/../data/phone"
+          h() { shasum -a 256 "$1" | cut -c1-12; }
+          rm -f "$res/judge-lora.gguf"
+          cp "$data/judge.gguf" "$res/judge.gguf"  # an earlier Debug build may have left a merged judge here
+          kind="base $(h "$res/judge.gguf")"
+          if [ "$CONFIGURATION" = Debug ]; then
+            if [ -f "$data/judge-user-lora.gguf" ]; then
+              cp "$data/judge-user-lora.gguf" "$res/judge-lora.gguf"
+              kind="$kind user-lora $(h "$res/judge-lora.gguf")"
+            elif [ -f "$data/judge-user.gguf" ]; then
+              cp "$data/judge-user.gguf" "$res/judge.gguf"
+              kind="user $(h "$res/judge.gguf")"
+            elif [ "${KB_USER_JUDGE:-}" = required ]; then
+              echo "error: $data has no judge-user-lora.gguf or judge-user.gguf, and KB_USER_JUDGE=required (.env)"
+              exit 1
+            else
+              echo "warning: $data has no judge of your own (judge-user-lora.gguf or judge-user.gguf): this Debug build carries the base judge"
+            fi
+          fi
+          echo "$kind" > "$res/judge.id"
+    dependencies:
+      - sdk: Accelerate.framework
+      - package: KBDecoder
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(BUNDLE_ID_PREFIX).KeyboardLab.Keys
+        # Keyboard/Info.plist is written by hand: Full Access and the server's keys are in the Debug build only
+        # (#if KB_DEV), and XcodeGen's generated plist can't vary by configuration.
+        INFOPLIST_FILE: Keyboard/Info.plist
+        INFOPLIST_PREPROCESS: YES
+        INFOPLIST_OTHER_PREPROCESSOR_FLAGS: -traditional
+        SWIFT_OBJC_BRIDGING_HEADER: Judge/llama_judge.h
+        HEADER_SEARCH_PATHS: ["$(SRCROOT)/../vendor/llama.cpp/include", "$(SRCROOT)/../vendor/llama.cpp/ggml/include"]
+        LIBRARY_SEARCH_PATHS: $(SRCROOT)/../vendor/build/$(PLATFORM_NAME)
+        OTHER_LDFLAGS: ["-lllama", "-lc++"]
+        # The judge's script writes into the bundle a file that no phase declares.
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+      configs:
+        Debug:
+          INFOPLIST_PREPROCESSOR_DEFINITIONS: KB_DEV=1
+          CODE_SIGN_ENTITLEMENTS: Keyboard/Debug.entitlements
+schemes:
+  KeyboardLab:
+    build:
+      targets:
+        KeyboardLab: all
+    run:
+      config: Debug
+    archive:
+      config: Release

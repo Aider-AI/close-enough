@@ -1,0 +1,3 @@
+# Keys of false hits for scripts/leak_scan.py: text that is in the code first and that a send happens to repeat.
+# A key is a hash of the matched words, so this file gives nothing away. One key per line.
+d4c78ead57a3  # ios/App/Home.swift: a tip in the app

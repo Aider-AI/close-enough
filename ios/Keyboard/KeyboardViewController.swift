@@ -1,0 +1,1367 @@
+import KBDecoder
+import UIKit
+
+/// The keyboard. It keeps the message being typed as a list of touches, sends the touches to the decoder on the
+/// phone (LocalDecoder), and keeps the text field showing the newest decode. The flow:
+/// - one decode in flight at a time; when it lands and the touches have changed, the newest touches go next;
+/// - the exact ("final") decode after 350 ms with no finger down, and before return;
+/// - backspace marks the last touch deleted, so a tap takes one letter and a swipe takes one word.
+/// A message ends at return; when the field becomes empty (the app sent it); when the text before the cursor stops
+/// matching what the keyboard put there (after a cursor move or an edit); when the user holds the space bar to
+/// move the cursor; and when the keyboard goes away.
+final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
+    private let layout = Layout.load()
+    private lazy var keys = KeysView(layout: layout)
+    private let status = UILabel()
+    private let globe = UIButton(type: .system)
+    private var height: NSLayoutConstraint?
+    #if KB_DEV
+    private let client = Client()  // the typing log: Debug build only
+    #endif
+    private let stripH: CGFloat = 32
+    // The middle of the strip's text, below the view's top. Sometimes the host draws a 17 pt cap with rounded corners
+    // above this view, and sometimes not. The cap is there after Apple's English keyboard, and not after the emoji
+    // keyboard or on a fresh open (iOS bug FB21449121, developer.apple.com/forums/thread/843093; the Simulator shows
+    // it too). The keyboard's own window and views are the same in both cases, so the code cannot tell which.
+    // One middle must do for both: with no cap, the grey above the bar is 0..25 pt (centre 12.5); with the cap,
+    // -17..25 pt (centre 4). 9.5 pt is between the two. At 7 pt (centred for the cap) the text touched the top edge
+    // when the cap was missing.
+    private let stripMid: CGFloat = 9.5
+    // The bar's middle: halfway between the bottom of the strip's text and the tops of the keys, so that the gaps are
+    // even. The text's glyphs reach about 7 pt below its middle; a key's top is KeysView.insetY below the strip.
+    // So: text to 16.5 pt, bar 24.75..28.75 pt, keys from 37 pt. A bar on the strip's bottom, 5 pt above the keys,
+    // looks crowded against them.
+    private var barMid: CGFloat { (stripMid + 7 + stripH + KeysView.insetY) / 2 }
+    private static let idleMs = 350  // the pause with no finger down before the exact decode
+    private static let dotMs = 1000.0  // two quick spaces after a word type ". " (kb/decoder.py, dot_ms)
+
+    // The shift key, as on iOS: a tap capitalizes the next word, a quick second tap locks capitals until the next
+    // tap. A touch keeps the state it began with (TouchEvent.shift), and the decoder applies it.
+    private var shift: String? { didSet { keys.shift = shift } }
+    private var lastShift = Date.distantPast
+    // Cursor moves from a hold on the space bar wait in `cursorDue` until the message has ended.
+    private var cursorReady = true
+    private var cursorDue = 0
+    #if KB_DEV
+    private static let noFullAccess = "Turn on Allow Full Access for this keyboard in Settings: it sends the typing log."
+    // The readers of data/log (kb/yardstick.py and others) take every "send" as the user's own typing. So a message
+    // sent in the Simulator, where only tests run, is logged as "test", with the source "ios-sim".
+    #if targetEnvironment(simulator)
+    private static let simulator = true
+    #else
+    private static let simulator = false
+    #endif
+    #endif
+
+    // The message being typed.
+    private var events: [TouchEvent] = []
+    private var nextID = 0
+    private var seq = 0  // counts changes to the touches, over all messages
+    private var message = 0  // counts messages: a reply for an earlier message is dropped
+    private var beforeEnd: Character?  // the last character before the message
+    /// The space the keyboard puts between the text before and the message. A swipe or a tapped space after a
+    /// word gets one, and so do taps after ".", ",", "!", "?", ";" or ":". Letter taps right after a letter or a
+    /// digit get none: they continue the word, as on iOS. With a space before every message after a word, a word
+    /// typed as two messages would split in two.
+    private var sep: String {
+        guard let c = beforeEnd, !c.isWhitespace, let first = liveEvents.first else { return "" }
+        if first.type == "swipe" || isSpace(first) || ".,!?;:".contains(c) { return " " }
+        return ""
+    }
+    // The text before the message, as much as the app gives (at most `beforeMax` characters). The judge reads it
+    // first, so a word fixed in mid-sentence is read in its sentence.
+    private var before = ""
+    static let beforeMax = 2000
+    // For the typing log (Debug build only), so that a fix can be paired with the message it fixes: this message's id,
+    // the text after the cursor at its start, and the last logged message with the time it ended.
+    private var msgID = ""
+    private var after = ""
+    private var prevMsg: String?
+    private var prevEnd = Date.distantPast
+    static let afterMax = 500
+    #if KB_DEV
+    // Edits that no message makes: a backspace with no touches of a message, a cursor move, a selection. The log gets
+    // one "edit" record per burst, `editQuietMs` after its last change. Without these records, a space between two
+    // words can go away, and the log cannot say how.
+    private var editDeleted = ""  // the characters that this burst deleted, in the field's order
+    private var editTask: Task<Void, Never>?
+    private var editLast = "\u{0}\u{0}"  // the field around the cursor in the last "edit" record; an empty field logs nothing
+    private var editPending = false  // a burst has started and is not yet logged
+    private static let editQuietMs = 500
+    private static let editSpan = 80  // the characters of the field logged on each side of the cursor
+    #endif
+    private var shown = ""  // what this message has put before the cursor, `sep` included
+    private var decodes: [(ids: [Int], text: String)] = []  // this message's decodes, oldest first
+    private var decodedSeq = -1
+    private var finalSeq = -1
+    private var failedSeq = -1
+    private var wantFinal = false
+    private var inflight = false
+    private var inflightStoppable = false  // the decode in flight is an exact one at a pause: a new touch stops it
+    private var awaiting = 0  // a send or a cursor hold waits for the exact decode (awaitFinal): no touch stops it
+    private var idle: Task<Void, Never>?
+    private var repeatTask: Task<Void, Never>?
+    private var literal = ""
+    private var model = ""
+    // The strip above the keys shows the readout of the message (the keys hit, with a cursor), or this note: an
+    // error from the server, until the next decode lands.
+    private var note: String?
+    // The strip as drawn: the live touch each character shows, with its x span in the label; and the label's width.
+    private var stripCells: [(event: TouchEvent?, x0: CGFloat, x1: CGFloat)] = []
+    private var stripW: CGFloat = -1
+    // The bar between the strip's text and the keys (showSettle, barMid): a slow orange pulse while the text in the
+    // field can still change, red when the decode failed, else green. The green bar at rest also tells this keyboard from
+    // the system's. The bar is as wide as the keyboard: a small spinner and dot at the strip's end were too small to
+    // see while typing. `down` holds the touches whose finger is still on the keys.
+    private let bar = UIView()
+    private let barFill = CALayer()  // the whole bar, in the state's colour
+    private static let barH: CGFloat = 4
+    private var down: Set<Int> = []
+    private var settled = Settle.none
+    #if KB_DEV
+    // The flag: it marks a message that was hard to type or came out wrong. The judge's training leaves a flagged
+    // send out (kb/yardstick.labelled_sends, Learner.load). A cursor move splits a message into pieces, each with its
+    // own id: the flag covers the pieces typed since the last send. With no message being typed, it goes on the last
+    // message sent. Each tap also records where the user was (flagPoint), and a hold takes the flag off.
+    private let flagButton = UIButton(type: .system)
+    private var pieces: [String] = []  // the ids of the logged pieces of the message being typed
+    private var pieceText = ""  // the last logged piece's text, for the note
+    private var piecesFlagged = false
+    private static let maxPieces = 10
+    #endif
+
+    /// One session id for this keyboard, kept between launches, so the decoder keeps its fit to this typist.
+    private let session: String = {
+        let d = UserDefaults.standard
+        if let s = d.string(forKey: "session") { return s }
+        let s = "ios-" + UUID().uuidString.prefix(8).lowercased()
+        d.set(s, forKey: "session")
+        return s
+    }()
+
+    private var liveEvents: [TouchEvent] { events.filter { !$0.deleted } }
+
+    // The retype fix (kb/fix.py; KBDecoder, Fix.swift). A flick left from the space bar starts it. The touches that
+    // follow are the retype, and the message's own touches wait. A flick right puts the fix in the field, and the
+    // cursor stays at the end. A second flick left shows the next span; a flick left or a backspace with no retype
+    // stops it.
+    private var fixing = false
+    private var retype: [TouchEvent] = []
+    private var fixSeq = 0  // counts changes to the retype
+    private var fixGot: (seq: Int, res: FixResult, ms: Double)?
+    private var fixBusy = false
+    private var fixPick = 0  // the shown span: an index into fixGot's spans
+    private var fixMoreMs: [Double] = []  // the spans decoded on request, for the typing log
+    private var fixIdle: Task<Void, Never>?
+    private var fixCommitDue = false
+    private static let fixMax = 5  // a flick left goes through the first fixMax spans of the cheap order
+
+    private var fixCount: Int { min(fixGot?.res.spans.count ?? 0, Self.fixMax) }
+
+    /// Span i can be shown: it is decoded, it changes the message, and no earlier span gave its text. With anchors,
+    /// a span can give the message back unchanged (the retype was the same words).
+    private func fixUsable(_ i: Int) -> Bool {
+        guard let res = fixGot?.res, i < res.spans.count, let t = res.spans[i].text, res.spans[i].events != nil else { return false }
+        return res.spans[i].raw != res.text && !res.spans[..<i].contains { $0.text == t }
+    }
+
+    // MARK: view
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        (view as? UIInputView)?.allowsSelfSizing = true
+        view.backgroundColor = Palette.board
+        keys.delegate = self
+        keys.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(keys)
+
+        globe.setImage(UIImage(systemName: "globe"), for: .normal)
+        globe.tintColor = Palette.text
+        globe.addTarget(self, action: #selector(handleInputModeList(from:with:)), for: .allTouchEvents)
+        status.font = .monospacedSystemFont(ofSize: 15, weight: .regular)
+        status.textColor = .label
+        status.lineBreakMode = .byClipping  // render() fits the line to the width itself
+        status.isUserInteractionEnabled = true
+        status.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(stripTapped)))
+        status.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        var items: [UIView] = [globe, status]
+        #if KB_DEV
+        // At the strip's left end: a high tap meant for "p", at the right end, would flag a message.
+        flagButton.addTarget(self, action: #selector(flagTapped), for: .touchUpInside)
+        flagButton.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(flagHeld)))
+        flagButton.setPreferredSymbolConfiguration(UIImage.SymbolConfiguration(pointSize: 15), forImageIn: .normal)
+        items.insert(flagButton, at: 1)
+        #endif
+        let strip = UIStackView(arrangedSubviews: items)
+        strip.axis = .horizontal
+        strip.spacing = 8
+        strip.alignment = .center
+        strip.isLayoutMarginsRelativeArrangement = true
+        strip.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 10)
+        strip.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(strip)
+
+        bar.isUserInteractionEnabled = false
+        bar.clipsToBounds = true
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        barFill.anchorPoint = CGPoint(x: 0, y: 0.5)
+        bar.layer.addSublayer(barFill)
+        view.addSubview(bar)
+        // The bar's colours are CGColors, which do not follow light and dark mode by themselves.
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in self.drawBar(animated: false) }
+
+        NSLayoutConstraint.activate([
+            // The stack is as tall as the grey above the bar and centred on stripMid. Its top is 4.5 pt above
+            // the view, but no glyph reaches there. A stack only 14 pt tall cut the descenders of the strip's text.
+            strip.centerYAnchor.constraint(equalTo: view.topAnchor, constant: stripMid),
+            strip.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            strip.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            strip.heightAnchor.constraint(equalToConstant: stripH - Self.barH),
+            globe.widthAnchor.constraint(equalToConstant: 28),
+            bar.centerYAnchor.constraint(equalTo: view.topAnchor, constant: barMid),
+            bar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            bar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            bar.heightAnchor.constraint(equalToConstant: Self.barH),
+            keys.topAnchor.constraint(equalTo: view.topAnchor, constant: stripH),
+            keys.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            keys.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            keys.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -2),
+        ])
+        #if KB_DEV
+        NSLayoutConstraint.activate([
+            flagButton.widthAnchor.constraint(equalToConstant: 30),
+            flagButton.heightAnchor.constraint(equalToConstant: stripH - Self.barH),  // the stack's height
+        ])
+        #endif
+        let h = view.heightAnchor.constraint(equalToConstant: 250)
+        h.priority = UILayoutPriority(999)
+        h.isActive = true
+        height = h
+    }
+
+    override func viewWillLayoutSubviews() {
+        super.viewWillLayoutSubviews()
+        globe.isHidden = !needsInputModeSwitchKey
+        let w = view.bounds.width
+        guard w > 0 else { return }
+        // The geometry: key width = keyboard width / 10 (at most 560 pt in all), row = key width x 1.35.
+        var rowH = min(w, 560) / CGFloat(layout.width) * CGFloat(layout.rowAspect)
+        if traitCollection.verticalSizeClass == .compact { rowH = min(rowH, 40) }  // landscape: keep the keys short
+        let h = (stripH + rowH * CGFloat(layout.rows) + 2).rounded()
+        if let height, abs(height.constant - h) > 0.5 { height.constant = h }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        if status.bounds.width != stripW { render() }
+        if barFill.bounds.width != bar.bounds.width { drawBar(animated: false) }
+    }
+
+
+    override func selectionDidChange(_ textInput: (any UITextInput)?) {
+        super.selectionDidChange(textInput)
+        if shown.isEmpty { render() }
+        noteEdit()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        // The system's edge gestures hold back touches on the outer keys. Let the touches through at once.
+        view.window?.gestureRecognizers?.forEach { $0.delaysTouchesBegan = false }
+        keys.returnLabel = returnLabel()
+        render()
+        drawBar(animated: false)  // the system takes away layer animations while the keyboard is hidden
+        LocalDecoder.shared.preload()
+        #if KB_DEV
+        client.sendOutbox()  // the log's batches that waited for the server (Outbox, ios/Shared/Client.swift)
+        #endif
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        down = []
+        logEdit()
+        endMessage("dismissed")
+    }
+
+    override func textDidChange(_ textInput: (any UITextInput)?) {
+        super.textDidChange(textInput)
+        keys.returnLabel = returnLabel()
+        noteEdit()
+        guard !shown.isEmpty else { return render() }
+        let before = textDocumentProxy.documentContextBeforeInput ?? ""
+        let after = textDocumentProxy.documentContextAfterInput ?? ""
+        if before.isEmpty && after.isEmpty {
+            endMessage("cleared")  // the app sent the message, or the field was cleared
+        } else if !fieldMatches() {
+            endMessage("moved")
+        }
+    }
+
+    // MARK: touches (KeysViewDelegate)
+
+    func touchBegan(layer: String, point: [Double]) -> TouchEvent {
+        stopExact()
+        LocalDecoder.shared.warm()
+        idle?.cancel()  // a finger is down, so the message is not finished: no exact decode yet
+        closeForCursor()
+        if !events.isEmpty && !fieldMatches() { endMessage("moved") }
+        logEdit()  // the edits before this touch go to the log before its message
+        if events.isEmpty { startMessage() }
+        let e = TouchEvent(id: nextID, layer: layer, pts: [point])
+        nextID += 1
+        if layer == "abc", let s = shift {
+            e.shift = s
+            if s == "once" { shift = nil }
+        }
+        if fixing { retype.append(e) } else { events.append(e) }
+        down.insert(e.id)
+        showSettle()
+        return e
+    }
+
+    func touchEnded(_ e: TouchEvent) {
+        down.remove(e.id)
+        // As on iOS: in the 123 and #+= layers, a space or an apostrophe takes the keyboard back to the letters.
+        if e.layer != "abc" && e.type == "tap" && keys.layerName == e.layer && [" ", "'"].contains(nearest(e)) {
+            keys.layerName = "abc"
+        }
+        if retype.contains(where: { $0 === e }) { fixChanged() } else if events.contains(where: { $0 === e }) { changed() }
+    }
+
+    func spaceFlick(left: Bool, _ e: TouchEvent?) {
+        if let e {
+            let began = events.count == 1 && events[0] === e  // the flick began a message: there is nothing to fix
+            down.remove(e.id)
+            events.removeAll { $0 === e }
+            retype.removeAll { $0 === e }
+            if began { resetMessage() }
+        }
+        if left { flickLeft() } else { flickRight() }
+        // The touch-down stopped the idle timer. A flick that did not start a fix leaves the message as it was.
+        if !fixing && !liveEvents.isEmpty && finalSeq != seq { scheduleIdle() }
+        showSettle()
+    }
+
+    func cursorBegan(_ e: TouchEvent) {
+        down.remove(e.id)
+        events.removeAll { $0 === e }  // the hold is not a space
+        seq += 1
+        showSettle()
+        cursorReady = false
+        let m = message
+        Task { [weak self] in
+            guard let self else { return }
+            await self.awaitFinal(m)
+            if m == self.message {
+                self.closeForCursor()
+            } else {  // the message ended another way (the keyboard went away): drop the moves
+                self.cursorReady = true
+                self.cursorDue = 0
+            }
+        }
+    }
+
+    /// End the message that the hold on the space bar interrupted, then make the cursor moves that waited. A new
+    /// touch calls it too, if the finger came up before the exact decode came back.
+    private func closeForCursor() {
+        guard !cursorReady else { return }
+        if liveEvents.isEmpty {
+            apply("")
+            resetMessage()
+        } else {
+            apply(target())
+            endMessage("cursor")
+        }
+        cursorReady = true
+        if cursorDue != 0 { textDocumentProxy.adjustTextPosition(byCharacterOffset: cursorDue) }
+        cursorDue = 0
+    }
+
+    func cursorMoved(_ n: Int) {
+        if cursorReady {
+            textDocumentProxy.adjustTextPosition(byCharacterOffset: n)
+            render()
+            noteEdit()
+        } else {
+            cursorDue += n
+        }
+    }
+
+    func controlDown(_ c: String) {
+        idle?.cancel()
+        closeForCursor()
+        guard c == "bksp" else { return }
+        stopExact()
+        backspace()
+        repeatTask?.cancel()
+        repeatTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(450))
+            while let self, !Task.isCancelled {
+                self.backspace()
+                try? await Task.sleep(for: .milliseconds(90))
+            }
+        }
+    }
+
+    func controlUp(_ c: String) {
+        switch c {
+        case "bksp":
+            repeatTask?.cancel()
+            repeatTask = nil
+        case "layer":
+            keys.layerName = keys.layerName == "abc" ? "123" : "abc"
+            shift = nil
+        case "sym", "nums":  // the 123 layer's "#+=" key, and the "123" key that comes back (kb/layout.json)
+            keys.layerName = c == "sym" ? "sym" : "123"
+        case "shift":
+            let now = Date()
+            if shift == "lock" {
+                shift = nil
+            } else if shift == "once" && now.timeIntervalSince(lastShift) < 0.35 {
+                shift = "lock"
+            } else {
+                shift = shift == nil ? "once" : nil
+            }
+            lastShift = now
+        case "send":
+            returnKey()
+            return
+        default:
+            break
+        }
+        if !liveEvents.isEmpty && finalSeq != seq { scheduleIdle() }
+    }
+
+    // MARK: the message
+
+    private func startMessage() {
+        let text = textDocumentProxy.documentContextBeforeInput ?? ""
+        beforeEnd = text.last
+        before = String(text.suffix(Self.beforeMax))
+        after = String((textDocumentProxy.documentContextAfterInput ?? "").prefix(Self.afterMax))
+        msgID = String(UUID().uuidString.prefix(8)).lowercased()
+    }
+
+    private func backspace() {
+        if fixing { return fixBackspace() }
+        guard let e = events.last(where: { !$0.deleted }) else {
+            deleteOutside()  // no touches of this message left: delete the text before it
+            render()
+            return
+        }
+        if !fieldMatches() {
+            endMessage("moved")
+            deleteOutside()
+            return
+        }
+        e.deleted = true
+        e.deletedAt = Int64(Date().timeIntervalSince1970 * 1000)
+        changed()
+    }
+
+    private func returnKey() {
+        if fixing { endFix("return") }
+        let m = message
+        Task { [weak self] in
+            guard let self else { return }
+            await self.awaitFinal(m)
+            if m == self.message { self.endMessage("return") }
+            self.textDocumentProxy.insertText("\n")
+        }
+    }
+
+    /// Ask for the exact decode of message `m`, and wait for it (up to 3 s).
+    private func awaitFinal(_ m: Int) async {
+        guard m == message && !liveEvents.isEmpty && finalSeq != seq else { return }
+        awaiting += 1
+        defer { awaiting -= 1 }
+        idle?.cancel()
+        decode(final: true)
+        let until = Date().addingTimeInterval(3)
+        while m == message && finalSeq != seq && failedSeq != seq && Date() < until {
+            try? await Task.sleep(for: .milliseconds(30))
+        }
+    }
+
+    private func changed() {
+        seq += 1
+        idle?.cancel()
+        wantFinal = false
+        if liveEvents.isEmpty {  // every touch of the message is deleted
+            apply("")
+            resetMessage()
+            return
+        }
+        render()
+        apply(target())
+        decode(final: false)
+        scheduleIdle()
+    }
+
+    private func scheduleIdle() {
+        idle?.cancel()
+        idle = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(KeyboardViewController.idleMs))
+            guard let self, !Task.isCancelled else { return }
+            self.decode(final: true)
+        }
+    }
+
+    /// What the field should show now: the newest decode of the touches so far, then the nearest keys of the taps
+    /// that no decode has covered yet. A swipe shows nothing until a decode covers it.
+    private func target() -> String {
+        let live = liveEvents
+        guard !live.isEmpty else { return "" }
+        let ids = live.map(\.id)
+        var text = "", used = 0
+        if let d = decodes.last(where: { $0.ids.count <= ids.count && Array(ids.prefix($0.ids.count)) == $0.ids }),
+           !d.ids.isEmpty {
+            text = d.text
+            used = d.ids.count
+            if !text.isEmpty && isSpace(live[used - 1]) { text += " " }  // the decode drops a trailing space
+        }
+        for k in used..<live.count where live[k].type == "tap" {
+            let c = nearest(live[k])
+            if c == " " && (text.isEmpty || text.hasSuffix(" ")) {
+                if text.hasSuffix(" ") && !text.hasSuffix(". ") && isDot(live, k) { text = String(text.dropLast()) + ". " }
+                continue
+            }
+            text += live[k].shift != nil ? c.uppercased() : c
+        }
+        // A message of space taps only puts its space in at once, as iOS does: the user may be splitting two words.
+        // A space that waits for a letter is lost at a cursor move or a dismissal.
+        if text.isEmpty { return live.allSatisfy(isSpace) ? sep : "" }
+        return sep + text
+    }
+
+    /// Touches k - 1 and k are two quick space taps after a word: they type ". ", as the decoder will.
+    private func isDot(_ live: [TouchEvent], _ k: Int) -> Bool {
+        guard k >= 2, isSpace(live[k]), isSpace(live[k - 1]), live[k].pts[0][2] - live[k - 1].pts[0][2] <= Self.dotMs
+        else { return false }
+        let w = live[k - 2]
+        return w.type == "swipe" || nearest(w).first.map { $0.isLetter || $0.isNumber } == true
+    }
+
+    private func nearest(_ e: TouchEvent) -> String {
+        layout.nearestChar(CGPoint(x: e.pts[0][0], y: e.pts[0][1]), layer: e.layer)?.c ?? ""
+    }
+
+    private func isSpace(_ e: TouchEvent) -> Bool { e.type == "tap" && nearest(e) == " " }
+
+    /// Change the field from `shown` to `target`: delete back to the common start, then type the rest.
+    private func apply(_ target: String) {
+        guard target != shown else { return }
+        if !fieldMatches() {
+            endMessage("moved")
+            return
+        }
+        let a = Array(shown), b = Array(target)
+        var common = 0
+        while common < a.count && common < b.count && a[common] == b[common] { common += 1 }
+        for _ in common..<a.count { textDocumentProxy.deleteBackward() }
+        if common < b.count { textDocumentProxy.insertText(String(b[common...])) }
+        shown = target
+    }
+
+    /// Whether the text before the cursor still ends with what this message put there. The proxy can give only
+    /// the end of a long text, and the app can change ' into a curly quote (smart punctuation).
+    private func fieldMatches() -> Bool {
+        guard !shown.isEmpty else { return true }
+        let before = Self.plain(textDocumentProxy.documentContextBeforeInput ?? "")
+        let mine = Self.plain(shown)
+        return before.hasSuffix(mine) || (!before.isEmpty && mine.hasSuffix(before))
+    }
+
+    private static func plain(_ s: String) -> String {
+        String(s.map { (c: Character) -> Character in
+            switch c {
+            case "\u{2018}", "\u{2019}": return "'"
+            case "\u{201C}", "\u{201D}": return "\""
+            default: return c
+            }
+        })
+    }
+
+    /// Deletes before the cursor outside any message: the selection if there is one, else one character. The Debug
+    /// build keeps what went for the next "edit" record.
+    private func deleteOutside() {
+        #if KB_DEV
+        let selected = textDocumentProxy.selectedText ?? ""
+        editDeleted = (selected.isEmpty ? String((textDocumentProxy.documentContextBeforeInput ?? "").suffix(1)) : selected)
+            + editDeleted
+        #endif
+        textDocumentProxy.deleteBackward()
+        noteEdit()
+    }
+
+    /// The field changed, or the cursor moved, with no message open: the "edit" record waits for a quiet spell.
+    private func noteEdit() {
+        #if KB_DEV
+        guard events.isEmpty && !fixing else { return }
+        editPending = true
+        editTask?.cancel()
+        editTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(KeyboardViewController.editQuietMs))
+            guard let self, !Task.isCancelled else { return }
+            self.logEdit()
+        }
+        #endif
+    }
+
+    /// Logs the waiting burst: what it deleted, and the field around the cursor after it. A burst that deleted
+    /// nothing and left the field as the last record showed it is skipped.
+    private func logEdit() {
+        #if KB_DEV
+        guard editPending else { return }
+        editPending = false
+        editTask?.cancel()
+        editTask = nil
+        let p = textDocumentProxy
+        let before = String((p.documentContextBeforeInput ?? "").suffix(Self.editSpan))
+        let after = String((p.documentContextAfterInput ?? "").prefix(Self.editSpan))
+        let selected = p.selectedText ?? ""
+        let deleted = editDeleted
+        editDeleted = ""
+        let state = [before, selected, after].joined(separator: "\u{0}")
+        guard !deleted.isEmpty || state != editLast else { return }
+        editLast = state
+        var rec: [String: Any] = [
+            "kind": "edit", "source": Self.simulator ? "ios-sim" : "ios", "session": session,
+            "deleted": deleted, "selected": selected, "before": before, "after": after,
+            "ts": Date().timeIntervalSince1970,
+        ]
+        if let m = prevMsg { rec["prev"] = m }
+        client.queue(json(rec))
+        #endif
+    }
+
+    private func endMessage(_ reason: String) {
+        #if KB_DEV
+        if !liveEvents.isEmpty {
+            let text = String(shown.dropFirst(sep.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            // Only a message that was sent is a "send" (the yardstick reads those); the others are kept as "end".
+            let sent = (reason == "return" || reason == "cleared") && !text.isEmpty
+            // "end_before" and "end_after" are the field around the cursor now: after a "moved" end, the cursor's
+            // new place. "prev" names the message logged before this one, so a fix finds the message it fixes.
+            var rec: [String: Any] = [
+                "kind": !sent ? "end" : Self.simulator ? "test" : "send",
+                "source": Self.simulator ? "ios-sim" : "ios", "end": reason, "session": session,
+                "events": events.map { $0.json() }, "context": [Any](), "before": before, "literal": literal,
+                "decoded": decodes.last?.text ?? "", "final": text, "edited": false, "model": model,
+                "shorthand": false, "msg": msgID, "after": after,
+                "end_before": String((textDocumentProxy.documentContextBeforeInput ?? "").suffix(Self.beforeMax)),
+                "end_after": String((textDocumentProxy.documentContextAfterInput ?? "").prefix(Self.afterMax)),
+            ]
+            if let p = prevMsg {
+                rec["prev"] = p
+                rec["prev_ms"] = Int(Date().timeIntervalSince(prevEnd) * 1000)
+            }
+            rec["ts"] = Date().timeIntervalSince1970
+            client.queue(json(rec))
+            // The copy for per-user learning, on the phone (LearnStore; the app trains on it).
+            if sent && !Self.simulator { LearnStore.append(json(rec)) }
+            if piecesFlagged { logFlag([msgID], on: true, extra: ["auto": true]) }  // a piece typed after the flag
+            if sent {
+                saveLastSent(msgs: pieces + [msgID], text: text, flagged: piecesFlagged)
+                pieces = []
+                piecesFlagged = false
+            } else {
+                pieces.append(msgID)
+                pieceText = text
+                if pieces.count > Self.maxPieces { pieces.removeFirst() }
+            }
+            prevMsg = msgID
+            prevEnd = Date()
+        }
+        if reason == "dismissed" {  // the keyboard went away: the next message is a new one
+            pieces = []
+            piecesFlagged = false
+        }
+        client.flush()  // the message's records, in one upload
+        #endif
+        resetMessage()
+    }
+
+    #if KB_DEV
+    /// What the flag acts on: the message being typed (its logged pieces and the live one), else the last one sent.
+    private func flagTarget() -> (msgs: [String], text: String, flagged: Bool, current: Bool)? {
+        let live = !liveEvents.isEmpty
+        if live || !pieces.isEmpty {
+            let text = live ? String(shown.dropFirst(sep.count)) : pieceText
+            return (pieces + (live ? [msgID] : []), text, piecesFlagged, true)
+        }
+        guard let d = UserDefaults.standard.dictionary(forKey: "lastSent"), let msgs = d["msgs"] as? [String],
+              !msgs.isEmpty else { return nil }
+        return (msgs, d["text"] as? String ?? "", d["flagged"] as? Bool ?? false, false)
+    }
+
+    /// The last message sent, kept between launches: the system can end the keyboard's process between two uses.
+    private func saveLastSent(msgs: [String], text: String, flagged: Bool) {
+        UserDefaults.standard.set(["msgs": msgs, "text": text, "flagged": flagged], forKey: "lastSent")
+    }
+
+    /// A tap puts a mark where the user is: the flag goes on the message, and the record keeps the point (flagPoint).
+    /// A second tap puts a second mark, so the user can tap at each moment of trouble. A hold takes the flag off.
+    @objc private func flagTapped() {
+        guard let t = flagTarget() else { return flash("Nothing to flag: type or send a message first.") }
+        let point = flagPoint()
+        if t.current {
+            piecesFlagged = true
+        } else {
+            saveLastSent(msgs: t.msgs, text: t.text, flagged: true)
+        }
+        logFlag(t.msgs, on: true, extra: point)
+        client.flush()
+        let text = t.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        flash("Flagged here: " + (text.count > 40 ? "…" + String(text.suffix(40)) : text))
+    }
+
+    @objc private func flagHeld(_ g: UILongPressGestureRecognizer) {
+        guard g.state == .began, let t = flagTarget() else { return }
+        guard t.flagged else { return flash("No flag to take off.") }
+        if t.current {
+            piecesFlagged = false
+        } else {
+            saveLastSent(msgs: t.msgs, text: t.text, flagged: false)
+        }
+        logFlag(t.msgs, on: false)
+        client.flush()
+        flash("The flag is off.")
+    }
+
+    /// Where the user was when they flagged, so that a diagnosis can start there. In a message:
+    /// its touches so far ("touches" counts the send record's "events", deleted ones too), the time since the last
+    /// touch or deletion, the text the message put in the field, and the strip's keys hit. After a message: the time
+    /// since it ended. Always: the state of the bar, and the field around the cursor.
+    private func flagPoint() -> [String: Any] {
+        let p = textDocumentProxy
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        var d: [String: Any] = [
+            "state": String(describing: settleState()), "seq": seq,
+            "strip": lineCells().map(\.ch).joined(),
+            "field_before": String((p.documentContextBeforeInput ?? "").suffix(Self.editSpan)),
+            "field_after": String((p.documentContextAfterInput ?? "").prefix(Self.editSpan)),
+        ]
+        if !liveEvents.isEmpty {
+            d["msg"] = msgID
+            d["touches"] = events.count
+            d["live"] = liveEvents.count
+            if let last = events.map({ max($0.t, $0.deletedAt ?? 0) }).max() { d["since_touch_ms"] = now - last }
+            d["shown"] = String(shown.dropFirst(sep.count))
+            d["decoded"] = decodes.last?.text ?? ""
+            if fixing { d["retype"] = retype.filter { !$0.deleted }.count }
+        } else if let m = prevMsg {
+            d["after_msg"] = m
+            d["since_end_ms"] = Int(Date().timeIntervalSince(prevEnd) * 1000)
+        }
+        return d
+    }
+
+    /// A "flag" record names the message ids it flags ("on": true) or unflags. The last one for an id wins. A record
+    /// from a tap carries the tap's point (flagPoint); one that the keyboard adds when a flagged piece ends has "auto".
+    /// It goes to the typing log and, beside the sends, to LearnStore, so that the app's training leaves the message out.
+    private func logFlag(_ msgs: [String], on: Bool, extra: [String: Any] = [:]) {
+        var rec: [String: Any] = [
+            "kind": "flag", "source": Self.simulator ? "ios-sim" : "ios", "session": session, "msgs": msgs, "on": on,
+            "ts": Date().timeIntervalSince1970,
+        ]
+        rec.merge(extra) { _, new in new }
+        client.queue(json(rec))
+        if !Self.simulator { LearnStore.append(json(rec)) }
+    }
+
+    /// The flag button: filled orange while the message being typed is flagged. After a send it is empty again, as a
+    /// typist expects, though a tap then still flags the message just sent, and a hold still takes its flag off
+    /// (flagTarget).
+    private func showFlag() {
+        let on = flagTarget().map { $0.current && $0.flagged } ?? false
+        flagButton.setImage(UIImage(systemName: on ? "flag.fill" : "flag"), for: .normal)
+        flagButton.tintColor = on ? .systemOrange : .secondaryLabel
+    }
+    #endif
+
+    private func resetMessage() {
+        events = []
+        shown = ""
+        beforeEnd = nil
+        before = ""
+        decodes = []
+        decodedSeq = -1
+        finalSeq = -1
+        failedSeq = -1
+        wantFinal = false
+        idle?.cancel()
+        idle = nil
+        literal = ""
+        message += 1
+        fixing = false
+        retype = []
+        fixGot = nil
+        fixIdle?.cancel()
+        fixCommitDue = false
+        render()
+    }
+
+    // MARK: the retype fix
+
+    private func flickLeft() {
+        if !fixing {
+            guard !liveEvents.isEmpty, fieldMatches() else { return flash("Nothing to fix: the fix works on the text typed since the cursor last moved.") }
+            idle?.cancel()
+            fixing = true
+            retype = []
+            fixGot = nil
+            fixPick = 0
+            fixSeq += 1
+            return render()
+        }
+        if retype.allSatisfy(\.deleted) { return endFix("cancel") }
+        guard let got = fixGot, got.seq == fixSeq, !fixBusy else { return }  // the fix is still on its way
+        fixNext(from: fixPick)
+    }
+
+    /// Show the next span after span i that can be shown. A span that is not decoded yet is decoded first.
+    private func fixNext(from i: Int) {
+        guard let got = fixGot, fixCount > 0 else { return fixSettled() }
+        var j = i
+        for _ in 0..<fixCount {
+            j = (j + 1) % fixCount
+            if !got.res.spans[j].done { return fixMore(j) }
+            if fixUsable(j) {
+                fixPick = j
+                break
+            }
+        }
+        fixSettled()
+    }
+
+    /// The shown span is settled: put it in the field if the user flicked right while the fix was on its way.
+    private func fixSettled() {
+        if fixCommitDue { return commitFix() }
+        render()
+    }
+
+    /// Decode span j on the phone, then show it, or the next one if it gives nothing new.
+    private func fixMore(_ j: Int) {
+        guard let got = fixGot else { return }
+        fixBusy = true
+        render()
+        let s = fixSeq, m = message
+        Task { [weak self] in
+            let more = try? await LocalDecoder.shared.fixMore(got.res, j)
+            guard let self else { return }
+            self.fixBusy = false
+            guard m == self.message, self.fixing else { return }
+            if s != self.fixSeq { return self.runFix() }
+            guard let more else {
+                self.flash("The fix failed.")
+                return self.fixSettled()
+            }
+            self.fixGot = (s, more.result, got.ms)
+            self.fixMoreMs.append(more.ms)
+            if self.fixUsable(j) {
+                self.fixPick = j
+                return self.fixSettled()
+            }
+            self.fixNext(from: j)
+        }
+    }
+
+    private func flickRight() {
+        guard fixing else { return }
+        if retype.allSatisfy(\.deleted) { return endFix("empty") }
+        if let got = fixGot, got.seq == fixSeq, !fixBusy { return commitFix() }
+        fixCommitDue = true
+        runFix()
+        render()
+    }
+
+    private func fixBackspace() {
+        guard let e = retype.last(where: { !$0.deleted }) else { return endFix("cancel") }
+        e.deleted = true
+        e.deletedAt = Int64(Date().timeIntervalSince1970 * 1000)
+        fixChanged()
+    }
+
+    private func fixChanged() {
+        fixSeq += 1
+        fixGot = nil
+        fixPick = 0
+        render()
+        fixIdle?.cancel()
+        guard !retype.allSatisfy(\.deleted) else { return }
+        fixIdle = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(KeyboardViewController.idleMs))
+            guard let self, !Task.isCancelled else { return }
+            self.runFix()
+        }
+    }
+
+    /// One fix in flight. When it lands for an older retype, the newest retype goes next.
+    private func runFix() {
+        guard fixing, !fixBusy else { return }
+        let rt = retype.filter { !$0.deleted }
+        guard !rt.isEmpty else { return }
+        fixBusy = true
+        let s = fixSeq, m = message
+        let body = json(["session": session, "events": liveEvents.map { $0.json() }, "retype": rt.map { $0.json() },
+                         "before": before])
+        Task { [weak self] in
+            let got = try? await LocalDecoder.shared.fix(body)
+            guard let self else { return }
+            self.fixBusy = false
+            guard m == self.message, self.fixing else { return }
+            if s != self.fixSeq { return self.runFix() }
+            guard let got else {
+                self.fixCommitDue = false
+                return self.flash("The fix failed.")
+            }
+            self.fixGot = (s, got.result, got.ms)
+            self.fixPick = 0
+            self.fixMoreMs = []
+            if !self.fixUsable(0) { return self.fixNext(from: 0) }
+            self.fixSettled()
+        }
+    }
+
+    /// Put the shown span's fix in the field. Its touches replace the message's. Every word is a kept swipe (HOLD), so
+    /// later decodes keep the message as the fix gave it. The fixed words show in blue; the others are "held".
+    private func commitFix() {
+        guard let got = fixGot else { return }
+        guard fixUsable(fixPick) else {
+            flash("No fix found.")
+            return endFix("none")
+        }
+        let sp = got.res.spans[fixPick]
+        let fresh: [TouchEvent] = sp.events!.map { t in
+            let e = TouchEvent(id: nextID, layer: t.layer ?? "abc", pts: t.pts, t: t.t.map { Int64($0) })
+            nextID += 1
+            e.type = t.type
+            e.shift = t.shift
+            e.kept = t.typed
+            if t.type == "swipe", let w = t.typed {
+                e.word = w
+                e.fixed = t.fixed == true
+                e.held = !e.fixed
+            }
+            return e
+        }
+        logFix(committed: true, reason: "commit", old: events.map { $0.json() }, got: got, span: sp)
+        events = fresh
+        seq += 1
+        decodes = [(fresh.map(\.id), sp.text ?? "")]
+        decodedSeq = seq
+        finalSeq = seq
+        fixing = false
+        retype = []
+        fixGot = nil
+        fixCommitDue = false
+        apply(target())
+        render()
+    }
+
+    private func endFix(_ reason: String) {
+        if !retype.isEmpty { logFix(committed: false, reason: reason, old: events.map { $0.json() }, got: fixGot, span: nil) }
+        fixing = false
+        retype = []
+        fixGot = nil
+        fixIdle?.cancel()
+        fixCommitDue = false
+        render()
+    }
+
+    /// The fix goes to the typing log as its own record ("kind": "fix"): the message's touches before it, the
+    /// retype, the spans, and the one put in the field. It records a word that the user corrected. Debug build only.
+    private func logFix(committed: Bool, reason: String, old: @autoclosure () -> [[String: Any]],
+                        got: (seq: Int, res: FixResult, ms: Double)?, span: FixSpan?) {
+        #if KB_DEV
+        var rec: [String: Any] = [
+            "kind": "fix", "source": Self.simulator ? "ios-sim" : "ios", "session": session, "msg": msgID,
+            "committed": committed, "reason": reason, "events": old(), "retype": retype.map { $0.json() },
+            "before": before, "shown": shown, "pick": fixPick,
+        ]
+        if let got {
+            rec["ms"] = (got.ms * 10).rounded() / 10
+            rec["more_ms"] = fixMoreMs.map { ($0 * 10).rounded() / 10 }
+            rec["words"] = got.res.words
+            rec["nr"] = got.res.nr
+            rec["spans"] = got.res.spans.prefix(6).map { s -> [String: Any] in
+                ["k": s.k, "k2": s.k2, "a": s.a, "b": s.b, "rs": s.rs, "re": s.re, "p": s.p, "q": s.q, "pre": s.pre,
+                 "done": s.done, "score": s.score as Any, "text": s.text as Any]
+            }
+        }
+        if let span { rec["text"] = span.text ?? "" }
+        rec["ts"] = Date().timeIntervalSince1970
+        client.queue(json(rec))
+        #endif
+    }
+
+    private func flash(_ text: String) {
+        note = text
+        render()
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(1800))
+            guard let self, self.note == text else { return }
+            self.note = nil
+            self.render()
+        }
+    }
+
+    /// The strip in fix mode: the retype as the keys hit, then the proposed fix with a few words around it, the
+    /// changed words in blue, and which of the first fixMax spans it is ("2/5").
+    private func fixLine() -> NSAttributedString {
+        let font = UIFont.monospacedSystemFont(ofSize: 15, weight: .regular)
+        let bold = UIFont.monospacedSystemFont(ofSize: 15, weight: .bold)
+        let out = NSMutableAttributedString(string: "✎ ", attributes: [.font: font, .foregroundColor: Palette.accent])
+        func add(_ t: String, _ c: UIColor, _ f: UIFont? = nil) {
+            out.append(NSAttributedString(string: t, attributes: [.font: f ?? font, .foregroundColor: c]))
+        }
+        let rt = retype.filter { !$0.deleted }
+        if rt.isEmpty {
+            add("retype the wrong words", .secondaryLabel)
+            return out
+        }
+        guard let got = fixGot, got.seq == fixSeq else {
+            var keysHit = ""
+            for e in rt { keysHit += e.type == "swipe" ? (keysHit.isEmpty ? "" : " ") + "~ " : nearest(e) }
+            add(keysHit, .label)
+            add("▏", Palette.accent)
+            if fixBusy || fixCommitDue { add(" …", .secondaryLabel) }
+            return out
+        }
+        guard fixUsable(fixPick) else {
+            add(fixBusy ? "…" : "no fix found", .secondaryLabel)
+            return out
+        }
+        let k = fixPick, spans = got.res.spans
+        let was = String(shown.dropFirst(sep.count)).split(separator: " ").map(String.init)
+        let now = (spans[k].text ?? "").split(separator: " ").map(String.init)
+        var p = 0
+        while p < was.count && p < now.count && was[p] == now[p] { p += 1 }
+        var q = 0
+        while q < was.count - p && q < now.count - p && was[was.count - 1 - q] == now[now.count - 1 - q] { q += 1 }
+        let lead = now[max(0, p - 3)..<p], mid = now[p..<(now.count - q)], tail = now[(now.count - q)..<min(now.count, now.count - q + 2)]
+        if p > 3 { add("…", .secondaryLabel) }
+        if !lead.isEmpty { add(lead.joined(separator: " ") + " ", .secondaryLabel) }
+        add(mid.isEmpty ? "(no change)" : mid.joined(separator: " "), Palette.accent, bold)
+        if !tail.isEmpty { add(" " + tail.joined(separator: " "), .secondaryLabel) }
+        add("  \(k + 1)/\(fixCount)", .tertiaryLabel)
+        if fixBusy { add(" …", .secondaryLabel) }
+        return out
+    }
+
+    // MARK: decoding
+
+    /// The exact decode in flight at a pause is stale when a new touch or a backspace comes: stop it. Its work would be
+    /// lost, and the touch would wait for it: in one day of typing, such decodes ran 10% of the decode time after the
+    /// next touch-down, and that touch waited p50 227 ms, p90 1.7 s (a rough count). The text that is sent does not
+    /// change: a send waits for its own exact decode, and no touch stops that one.
+    private func stopExact() {
+        guard inflight, inflightStoppable, awaiting == 0 else { return }
+        LocalDecoder.shared.stopExact()
+        inflightStoppable = false
+        wantFinal = false
+    }
+
+    /// One decode in flight at a time: the decoder takes one request at a time, so stale requests would queue.
+    private func decode(final: Bool) {
+        let live = liveEvents
+        guard !live.isEmpty else { return }
+        if final { wantFinal = true }
+        guard !inflight else { return }
+        inflight = true
+        let s = seq, fin = wantFinal, m = message, ids = live.map(\.id)
+        let stoppable = fin && awaiting == 0
+        inflightStoppable = stoppable
+        let body = json([
+            "session": session, "seq": s, "events": events.map { $0.json() }, "context": [Any](), "before": before,
+            "shorthand": false, "final": fin,
+        ])
+        Task { [weak self] in
+            guard let self else { return }
+            let out: DecodeReply
+            if stoppable && !self.inflightStoppable {  // a touch stopped it before it started
+                self.inflight = false
+                self.pump()
+                return
+            }
+            do {
+                let got = try await LocalDecoder.shared.decode(body, stoppable: stoppable)
+                out = got.reply
+                #if KB_DEV
+                // The phone's decode goes to the server's typing log.
+                var rec = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
+                rec.merge(got.extra) { _, new in new }
+                rec["text"] = got.reply.text ?? ""
+                rec["literal"] = got.reply.literal ?? ""
+                rec["swipes"] = got.reply.swipes ?? []
+                rec["kind"] = "decode"
+                rec["ts"] = Date().timeIntervalSince1970
+                self.client.queue(self.json(rec))
+                #endif
+            } catch let stopped as LocalDecoder.Stopped {
+                #if KB_DEV
+                // A stopped decode goes to the typing log with its time and judge tokens, and with no text.
+                var rec = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
+                rec.merge(stopped.extra) { _, new in new }
+                rec["kind"] = "decode"
+                rec["ts"] = Date().timeIntervalSince1970
+                self.client.queue(self.json(rec))
+                #else
+                _ = stopped
+                #endif
+                self.inflight = false
+                self.inflightStoppable = false
+                self.pump()
+                return
+            } catch {
+                let why = (error as? LocalDecoder.Failure)?.what ?? error.localizedDescription
+                out = DecodeReply(text: nil, literal: nil, swipes: nil, model: nil, ms: nil, error: "The decoder failed: \(why)")
+            }
+            if let err = out.error {
+                if m == self.message { self.failedSeq = s }
+                self.note = err
+                self.render()
+            } else if m == self.message {
+                self.decodes.append((ids, out.text ?? ""))
+                if self.decodes.count > 64 { self.decodes.removeFirst(self.decodes.count - 64) }
+                self.decodedSeq = s
+                if fin { self.finalSeq = s }
+                self.literal = out.literal ?? ""
+                self.model = out.model ?? ""
+                for (e, w) in zip(live.filter { $0.type == "swipe" }, out.swipes ?? []) { e.word = w }
+                self.apply(self.target())
+                self.note = nil
+                self.render()
+            }
+            self.inflight = false
+            self.inflightStoppable = false
+            self.pump()
+        }
+    }
+
+    /// After a reply: decode the newer touches, or get the exact decode if it is wanted and not shown yet.
+    private func pump() {
+        guard !inflight, !liveEvents.isEmpty else { return }
+        if decodedSeq != seq && failedSeq != seq {
+            decode(final: false)
+        } else if wantFinal && finalSeq != seq && failedSeq != seq {
+            decode(final: true)
+        }
+    }
+
+    // MARK: small parts
+
+    private func json(_ obj: [String: Any]) -> Data { (try? JSONSerialization.data(withJSONObject: obj)) ?? Data() }
+
+    /// The strip: the note if there is one, else the line up to the cursor. The text before the message is grey.
+    /// The message shows as the keys hit, before any decode: each tap's nearest key, and each swipe's own word ("~"
+    /// until the server has read it). So a backspace visibly takes the last touch away, even when the decoded text
+    /// stays the same. Past the message's start, the cursor goes on through the grey text that backspace deletes.
+    /// Words kept as typed are blue. When the line is too long, its start gives way to "…": the cursor stays in view.
+    private func render() {
+        defer {
+            showSettle()
+            #if KB_DEV
+            showFlag()
+            #endif
+        }
+        stripW = status.bounds.width
+        stripCells = []
+        #if KB_DEV
+        guard hasFullAccess else { status.text = Self.noFullAccess; return }
+        #endif
+        if let note {
+            status.attributedText = NSAttributedString(string: note, attributes: [
+                .font: UIFont.systemFont(ofSize: 13), .foregroundColor: UIColor.secondaryLabel,
+            ])
+            return
+        }
+        if fixing {
+            status.attributedText = fixLine()
+            return
+        }
+        let font = UIFont.monospacedSystemFont(ofSize: 15, weight: .regular)
+        func width(_ t: String) -> CGFloat { (t as NSString).size(withAttributes: [.font: font]).width }
+        let cells = lineCells()
+        let widths = cells.map { width($0.ch) }
+        let room = stripW > 0 ? stripW : 300
+        let ellipsis = width("…")
+        var start = cells.count, used = width("▏")
+        while start > 0 && used + widths[start - 1] <= room {
+            used += widths[start - 1]
+            start -= 1
+        }
+        let cut = start > 0
+        if cut {
+            used += ellipsis
+            while start < cells.count && used > room {
+                used -= widths[start]
+                start += 1
+            }
+        }
+        let out = NSMutableAttributedString()
+        var x: CGFloat = 0
+        if cut {
+            out.append(NSAttributedString(string: "…", attributes: [.font: font, .foregroundColor: UIColor.secondaryLabel]))
+            x = ellipsis
+        }
+        for k in start..<cells.count {
+            let c = cells[k]
+            out.append(NSAttributedString(string: c.ch, attributes: [.font: font, .foregroundColor: c.color]))
+            stripCells.append((c.event, x, x + widths[k]))
+            x += widths[k]
+        }
+        out.append(NSAttributedString(string: "▏", attributes: [.font: font, .foregroundColor: Palette.accent]))
+        status.attributedText = out
+    }
+
+    /// The state of the text in the field, for the bar along the bottom of the strip.
+    /// - busy: a finger is down, or the exact decode of the touches so far is not in the field yet. In fix mode: the
+    ///   fix for the retype so far is not shown yet.
+    /// - done: nothing changes the text until the next touch. In fix mode: the shown fix is the one for the retype.
+    /// - failed: the decode of the touches so far failed (the strip shows why).
+    /// - none: no message is being typed.
+    private enum Settle { case none, busy, done, failed }
+
+    private func settleState() -> Settle {
+        if fixing {
+            if retype.allSatisfy(\.deleted) { return down.isEmpty ? .none : .busy }
+            return !down.isEmpty || fixBusy || fixCommitDue || fixGot?.seq != fixSeq ? .busy : .done
+        }
+        if liveEvents.isEmpty { return .none }
+        if !down.isEmpty { return .busy }
+        if failedSeq == seq { return .failed }
+        return finalSeq == seq ? .done : .busy
+    }
+
+    private func showSettle() {
+        let s = settleState()
+        guard s != settled else { return }
+        let was = settled
+        settled = s
+        drawBar(animated: was == .busy)
+    }
+
+    /// The bar for the state: busy is orange, and its brightness rises and falls slowly (2.4 s a cycle); done and
+    /// none are green; failed is red. After busy, the green or red fills in from the left in 0.15 s, which the eye
+    /// catches. The green bar at rest tells this keyboard from the system's. A busy segment that runs across the bar
+    /// every 0.9 s is too fast and distracting.
+    private func drawBar(animated: Bool) {
+        let w = bar.bounds.width, h = bar.bounds.height
+        let color: UIColor = settled == .busy ? .systemOrange : settled == .failed ? .systemRed : .systemGreen
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        barFill.removeAllAnimations()
+        barFill.bounds = CGRect(x: 0, y: 0, width: w, height: h)
+        barFill.position = CGPoint(x: 0, y: h / 2)
+        barFill.opacity = 1
+        barFill.backgroundColor = color.resolvedColor(with: traitCollection).cgColor
+        CATransaction.commit()
+        guard w > 0 else { return }
+        if settled == .busy {
+            let pulse = CABasicAnimation(keyPath: "opacity")
+            pulse.fromValue = 0.9
+            pulse.toValue = 0.35
+            pulse.duration = 1.2
+            pulse.autoreverses = true
+            pulse.repeatCount = .infinity
+            pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            barFill.add(pulse, forKey: "pulse")
+        } else if animated {
+            let fill = CABasicAnimation(keyPath: "transform.scale.x")
+            fill.fromValue = 0
+            fill.toValue = 1
+            fill.duration = 0.15
+            fill.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            barFill.add(fill, forKey: "fill")
+        }
+    }
+
+    /// The characters of the line up to the cursor, each with its colour and the live touch it shows (nil for the
+    /// text before the message). The text before is the message's `before` while a message is live, else the
+    /// field's. Only its last line shows.
+    private struct Cell {
+        let ch: String
+        let color: UIColor
+        var event: TouchEvent? = nil
+    }
+
+    private func lineCells() -> [Cell] {
+        let live = liveEvents
+        let context = live.isEmpty ? (textDocumentProxy.documentContextBeforeInput ?? "") : before
+        let line = context.split(separator: "\n", omittingEmptySubsequences: false).last.map(String.init) ?? ""
+        var out = line.suffix(80).map { Cell(ch: String($0), color: .secondaryLabel) }
+        if !live.isEmpty && !sep.isEmpty { out.append(Cell(ch: sep, color: .secondaryLabel)) }
+        var text = "", afterSwipe = false
+        for e in live {
+            var gap = "", piece: String
+            if e.type == "swipe" {
+                if !text.isEmpty && !text.hasSuffix(" ") { gap = " " }
+                piece = e.kept ?? e.word ?? "~"
+            } else {
+                let c = nearest(e)
+                if afterSwipe && c != " " { gap = " " }
+                piece = e.shift != nil ? c.uppercased() : c
+            }
+            afterSwipe = e.type == "swipe"
+            text += gap + piece
+            if !gap.isEmpty { out.append(Cell(ch: gap, color: .label)) }
+            let color = e.kept != nil && !e.held ? Palette.accent : UIColor.label
+            out += piece.map { Cell(ch: String($0), color: color, event: e) }
+        }
+        return out
+    }
+
+    private func isLetterTap(_ e: TouchEvent) -> Bool {
+        e.type == "tap" && e.layer == "abc" && nearest(e).first?.isLetter == true
+    }
+
+    /// A tap on the strip keeps the word under the finger exactly as the strip shows it. For tapped letters, the
+    /// word is the run of letter taps around the nearest letter within 14 pt, and the server gets each letter as
+    /// "typed". For a swipe, it is the swipe's own word, which the server gets as the swipe's "typed". A second tap
+    /// gives the word back to the decoder. A swipe that the server has not read yet ("~") and the grey text before
+    /// the message can't be kept.
+    @objc private func stripTapped(_ g: UITapGestureRecognizer) {
+        let x = g.location(in: status).x
+        var best: (d: CGFloat, e: TouchEvent)?
+        for c in stripCells {
+            guard let e = c.event, isLetterTap(e) || (e.type == "swipe" && (e.kept ?? e.word) != nil) else { continue }
+            let d = x < c.x0 ? c.x0 - x : x > c.x1 ? x - c.x1 : 0
+            if d <= 14 && d < (best?.d ?? .infinity) { best = (d, e) }
+        }
+        let live = liveEvents
+        guard let hit = best?.e, let i = live.firstIndex(where: { $0 === hit }) else { return }
+        hit.held = false
+        if hit.type == "swipe" {
+            hit.kept = hit.kept == nil ? hit.word : nil
+            changed()
+            return
+        }
+        var lo = i, hi = i
+        while lo > 0 && isLetterTap(live[lo - 1]) { lo -= 1 }
+        while hi < live.count - 1 && isLetterTap(live[hi + 1]) { hi += 1 }
+        let run = live[lo...hi]
+        let keep = run.contains { $0.kept == nil }
+        for e in run { e.kept = keep ? nearest(e) : nil }
+        changed()
+    }
+
+    private func returnLabel() -> String {
+        switch textDocumentProxy.returnKeyType ?? .default {
+        case .go: return "go"
+        case .google, .search, .yahoo: return "search"
+        case .join: return "join"
+        case .next: return "next"
+        case .route: return "route"
+        case .send: return "send"
+        case .done: return "done"
+        case .continue: return "continue"
+        case .emergencyCall: return "SOS"
+        default: return "return"
+        }
+    }
+}

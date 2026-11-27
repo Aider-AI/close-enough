@@ -1,0 +1,270 @@
+"""Four keyboard rules in the decoder (kb/decoder.py), as iOS has them, the keys of the "#+=" layer, and taps
+that the decoder got wrong in real phone typing.
+
+- Two quick space taps after a word or a number type ". " (`dot_ms`). A slow second tap, or two spaces after a
+  comma, stay a space.
+- The shift key: an event's "shift" is "once" (capitalize the word that the touch begins) or "lock" (upper-case it).
+- The message's first word gets a capital only when the text before it (`before`) ends a sentence.
+- "i" and its contractions become "I".
+- A space tapped in 123 is a space ("1 and", not "1. And"). Letters among symbols keep every letter ("x=y"). Two
+  words tapped with no space between them come apart ("labelsshould"); one long word stays whole.
+
+It decodes synthetic touches at the key centres, then the user's sends that have two quick space taps, with the
+rule off (dot_ms 0) and on: with the rule on, the sends' word errors (yardstick.norm) must not be more in all.
+One send may get worse where two readings are near a tie, if others get better.
+
+  uv run python tests/test_keys.py
+"""
+import sys
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from kb import yardstick  # noqa: E402
+from kb.decoder import Decoder, capitalize  # noqa: E402
+from kb.layout import get_layer  # noqa: E402
+
+ABC = get_layer("abc")
+
+
+class Hand:
+    """Touches at the key centres. A tap comes `gap` ms after the touch before it."""
+
+    def __init__(self):
+        self.t, self.events = 0, []
+
+    def tap(self, keys: str, shift=None, gap: int = 150, layer: str = "abc", dx: float = 0.0,
+            keep: bool = False) -> "Hand":
+        """Taps at the key centres. `keep`: the user kept the word as typed, so each tap carries its letter."""
+        for k in keys:
+            self.t += gap
+            x, y = get_layer(layer).center[k]
+            e = {"type": "tap", "layer": layer, "pts": [[x + dx, y, self.t]]}
+            if shift:
+                e["shift"] = shift
+            if keep:
+                e["typed"] = k
+            self.events.append(e)
+        return self
+
+    def at(self, layer: str, key: str, dx: float = 0.0, dy: float = 0.0, shift=None, keep: str | None = None) -> "Hand":
+        """One tap off a key's centre by (dx, dy) key pitches. `keep`: the letter it was kept as."""
+        x, y = get_layer(layer).center[key]
+        self.t += 150
+        self.events.append({"type": "tap", "layer": layer, "pts": [[x + dx, y + dy, self.t]]})
+        if shift:
+            self.events[-1]["shift"] = shift
+        if keep:
+            self.events[-1]["typed"] = keep
+        return self
+
+    def swipe(self, word: str, shift=None, keep: str | None = None) -> "Hand":
+        """A path in straight lines through the letters' centres: 8 points a key, 12 ms apart. `keep`: the word
+        that the user kept for it."""
+        c = [np.array(ABC.center[k], dtype=float) for k in word]
+        pts = [c[0]] + [a + (b - a) * s / 8 for a, b in zip(c, c[1:]) if np.any(a != b) for s in range(1, 9)]
+        self.t += 150
+        e = {"type": "swipe", "layer": "abc", "pts": [[float(p[0]), float(p[1]), self.t + 12 * j] for j, p in enumerate(pts)]}
+        self.t = e["pts"][-1][2]
+        if shift:
+            e["shift"] = shift
+        if keep:
+            e["typed"] = keep
+        self.events.append(e)
+        return self
+
+    def drag(self, key: str, dx: float, keep: str | None = None) -> "Hand":
+        """A short swipe from a key's centre, `dx` key pitches to the right: it may be a tap that slid."""
+        x, y = ABC.center[key]
+        self.t += 150
+        e = {"type": "swipe", "layer": "abc", "pts": [[x + dx * j / 4, y, self.t + 12 * j] for j in range(5)]}
+        self.t = e["pts"][-1][2]
+        if keep:
+            e["typed"] = keep
+        self.events.append(e)
+        return self
+
+
+def quick_spaces(live: list[dict], ms: float) -> bool:
+    """Two space taps (by nearest key) within `ms`, after a letter or a swipe."""
+    def space(e):
+        return e["type"] == "tap" and e.get("layer", "abc") == "abc" and ABC.nearest(*e["pts"][0][:2]) == " "
+    for k in range(2, len(live)):
+        w = live[k - 2]
+        if (space(live[k]) and space(live[k - 1]) and live[k]["pts"][0][2] - live[k - 1]["pts"][0][2] <= ms
+                and (w["type"] == "swipe" or get_layer(w.get("layer", "abc")).nearest(*w["pts"][0][:2]).isalnum())):
+            return True
+    return False
+
+
+dec = Decoder()
+cases = [
+    ("two quick spaces", Hand().tap("hi").tap("  ").tap("there"), "Hi. There"),
+    ("two quick spaces at the end", Hand().tap("hi").tap("  "), "Hi."),
+    ("three quick spaces", Hand().tap("hi").tap("   ").tap("there"), "Hi. There"),
+    ("a slow second space", Hand().tap("hi").tap(" ").tap(" ", gap=1500).tap("there"), "Hi there"),
+    ("two spaces after a comma", Hand().tap("hi,").tap("  ").tap("there"), "Hi, there"),
+    ("two quick spaces after a swipe", Hand().swipe("hello").tap("  ").swipe("there"), "Hello. There"),
+    ("shift once, taps", Hand().tap("hi ").tap("t", shift="once").tap("here"), "Hi There"),
+    # A word has the forms that English text writes it in, each at a cost (kb/case_forms.tsv.gz). Before that table,
+    # every word of up to 4 letters had an all-caps form: "pawn to" came out "PAWN TO", and "hi" next to a
+    # caps-lock word came out "HI".
+    ("short words, no shift", Hand().tap("pawn to"), "Pawn to"),
+    ("an acronym, no shift", Hand().tap("show me the pdf"), "Show me the PDF"),
+    ("a short word next to caps lock", Hand().tap("hi ").tap("there", shift="lock"), "Hi THERE"),
+    ("a name, no shift", Hand().tap("we drove to canada"), "We drove to Canada"),
+    ("a mixed-case word, no shift", Hand().tap("my iphone is old"), "My iPhone is old"),
+    ("caps lock, taps", Hand().tap("hello ").tap("there", shift="lock"), "Hello THERE"),
+    ("shift once, swipe", Hand().tap("hi ").swipe("there", shift="once"), "Hi There"),
+    ("caps lock, swipe", Hand().tap("hello ").swipe("there", shift="lock"), "Hello THERE"),
+    # A word with a caps-lock tap in it is taken as typed. Before that rule, "HWP" became "HOW" and "WHO", "IBM"
+    # became "IM", and "LPR" became "LOR".
+    ("caps lock, an acronym", Hand().tap("the ").tap("hwp", shift="lock"), "The HWP"),
+    ("caps lock, an acronym after a word", Hand().tap("rotate the ").tap("hwp", shift="lock").tap(" now"),
+     "Rotate the HWP now"),
+    ("caps lock, a lone letter", Hand().tap("plan ").tap("r", shift="lock"), "Plan R"),
+    ("caps lock, an acronym and an s", Hand().tap("two ").tap("pdf", shift="lock").tap("s"), "Two PDFs"),
+    # A word kept as typed (a tap on the keyboard's readout) is exactly its kept letters, in any case.
+    ("kept as typed", Hand().tap("the ").tap("hwp", keep=True), "The hwp"),
+    ("kept as typed, then more words", Hand().tap("rotate the ").tap("hwp", keep=True).tap(" now"),
+     "Rotate the hwp now"),
+    ("kept as typed, with a shift", Hand().tap("the ").tap("h", shift="once", keep=True).tap("wp", keep=True),
+     "The Hwp"),
+    ("kept as typed, after a missing space", Hand().tap("the").tap("hwp", keep=True), "Thehwp"),
+    # The kept letter is the one the readout showed, even where the tap model reads another key.
+    ("a kept letter wins over the tap", Hand().tap("the ").tap("hw", keep=True).at("abc", "o", keep="p"),
+     "The hwp"),
+    # An "R" tapped at the R key's right edge (x 3.99) became "T" through the lexicon.
+    ("caps lock, a tap near a key's edge", Hand().tap("the ").tap("lp", shift="lock").at("abc", "r", dx=0.4,
+                                                                                       shift="lock"), "The LPR"),
+    # The text before the message in the field (`before`): its first word gets a capital only at a sentence start.
+    ("typed after a comma", Hand().tap("and "), "and", "Hi, "),
+    ("typed in a word's middle", Hand().tap("and "), "and", "Hi"),
+    ("typed after a sentence", Hand().tap("and "), "And", "Hi. "),
+    ("typed after a closing quote", Hand().tap("and "), "And", 'He said "hi." '),
+    ("typed after a new line", Hand().tap("and "), "And", "Hi,\n"),
+    # The judge picks "But", "The" and "Really" by itself here, because it reads the message as a whole text.
+    ("taps after a comma", Hand().tap("but not now"), "but not now", "Hi, "),
+    ("swipes after a comma", Hand().swipe("the").tap(" ").swipe("you"), "the you", "Hi, "),
+    ("a swipe after a comma", Hand().swipe("really"), "really", "Hi, "),
+    ("shift once after a comma", Hand().swipe("really", shift="once"), "Really", "Hi, "),
+    ("a sentence inside the message", Hand().tap("and").tap("  ").tap("so"), "and. So", "Hi, "),
+    # "i" becomes "I", as on iOS. The judge often keeps "i".
+    ("a lone i at the end", Hand().tap("so do i"), "So do I"),
+    ("a lone i at the start", Hand().tap("i think so"), "I think so"),
+    ("a lone i after a comma", Hand().tap("i think"), "I think", "Hi, "),
+    # The "#+=" layer ("sym" in kb/layout.json). "]" and "}" join the word before them, as ")" does.
+    ("every #+= key", Hand().tap("[]{}#%^*+=_\\|~<>€£¥•", layer="sym"), "[]{}#%^*+=_\\|~<>€£¥•"),
+    ("a hashtag", Hand().tap("#", layer="sym").tap("tag"), "#tag"),
+    ("a percentage", Hand().tap("50", layer="123").tap("%", layer="sym"), "50%"),
+    ("brackets around a word", Hand().tap("see ").tap("[", layer="sym").tap("x").tap("]", layer="sym").tap(" ok"),
+     "See [x] ok"),
+    ("a currency sign", Hand().tap("cost ").tap("€", layer="sym").tap("5", layer="123"), "Cost €5"),
+    # A space tapped in 123 is a space, not a character. As a character, it made "1 and" come out "1. And".
+    ("a number, a space in 123, a word", Hand().tap("3", layer="123").tap(" ", layer="123").tap("year average"),
+     "3 year average"),
+    ("numbers between words", Hand().tap("1", layer="123").tap(" ", layer="123").tap("and ").tap("2", layer="123")
+     .tap(" ", layer="123").tap("are close"), "1 and 2 are close"),
+    ("a number after a word", Hand().tap("no ").tap("1", layer="123").tap(" ", layer="123").tap("needs"),
+     "No 1 needs"),
+    ("two quick spaces after a number", Hand().tap("1234", layer="123").tap(" ", layer="123").tap(" "), "1234."),
+    # As in a real send: letters land left of centre (the fit gives -0.24 key here, -0.26 in the send), so the
+    # decoder moves each letter tap right. When a space tap counted only where the offsets moved it, that moved the
+    # second space, at the space bar's right end (x 7.26), onto ".", and the period was lost.
+    ("two quick spaces at the space bar's end", Hand().tap("typing something ", dx=-0.3).tap("1234", layer="123")
+     .tap(" ", layer="123").at("abc", " ", dx=7.26 - ABC.center[" "][0], dy=3.75 - ABC.center[" "][1]),
+     "Typing something 1234."),
+    # A "!" tapped low on its key, near the space bar, is still a "!".
+    ("a low !", Hand().tap("so do that").at("123", "!", dy=0.25), "So do that!"),
+    # A missing space (`split_min`): two tapped words with no space touch between them.
+    ("a missing space", Hand().tap("labelsshould be"), "Labels should be"),
+    ("a missing space in a sentence", Hand().tap("put it onthe table"), "Put it on the table"),
+    ("a long word stays whole", Hand().tap("something important"), "Something important"),
+    # A swipe that the user kept is the word that the strip showed for it (the event's "typed"), and no other.
+    ("a kept swipe", Hand().tap("the ").swipe("hwp", keep="hwp"), "The hwp"),
+    ("a kept swipe, then more words", Hand().swipe("rotate").tap(" ").swipe("the").tap(" ")
+     .swipe("hwp", keep="hwp").tap(" ").swipe("now"), "Rotate the hwp now"),
+    ("a kept swipe is its kept word", Hand().tap("it is ").swipe("typed", keep="tired"), "It is tired"),
+    ("a kept short swipe is no tap", Hand().tap("one ").drag("o", 0.2, keep="of").tap(" them"), "One of them"),
+    ("a kept swipe with a shift", Hand().tap("the ").swipe("hwp", shift="once", keep="hwp"), "The Hwp"),
+]
+# Letters among symbols. The judge may pick capitals ("X=Y"), so only the letters and the symbols are checked: no
+# letter may vanish (before `letter_space_min`, "x=y" gave "=y"), and shorthand does not expand them ("y" as "why").
+lone_cases = [
+    ("x=y", Hand().tap("x").tap("=", layer="sym").tap("y")),
+    ("a+b=c", Hand().tap("a").tap("+", layer="sym").tap("b").tap("=", layer="sym").tap("c")),
+    ("a/b/c", Hand().tap("a").tap("/", layer="123").tap("b").tap("/", layer="123").tap("c")),
+    ("if x=y then", Hand().tap("if ").tap("x").tap("=", layer="sym").tap("y").tap(" then")),
+]
+# capitalize() alone, for forms that are hard to tap here (the apostrophe is in the 123 layer).
+text_cases = [
+    ("so do i.", True, "So do I."),
+    ("i'm here and i'll go", True, "I'm here and I'll go"),
+    ("i've seen it, i'd say", True, "I've seen it, I'd say"),
+    ("i’m here", True, "I’m here"),
+    ("and i", False, "and I"),
+    # "i.e. " followed by a word would end a sentence for capitalize() (a known limit), so this case has a comma.
+    ("see i.e., this", True, "See i.e., this"),
+    ("go to x.com/i/y", True, "Go to x.com/i/y"),
+    ("wi-fi in pi and 'i'", True, "Wi-fi in pi and 'i'"),
+    ("in it is", True, "In it is"),
+]
+bad = 0
+for name, hand, want, *before in cases:
+    got = dec.decode(hand.events, [], True, before=before[0] if before else "")["text"]
+    ok = got == want
+    bad += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {name}: {got!r}" + ("" if ok else f" (want {want!r})"))
+for want, hand in lone_cases:
+    got = dec.decode(hand.events, [], True)["text"]
+    ok = got.lower() == want
+    bad += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {want}: {got!r}")
+for text, start, want in text_cases:
+    got = capitalize(text, start)
+    bad += got != want
+    print(f"{'ok  ' if got == want else 'FAIL'} capitalize({text!r}): {got!r}" + ("" if got == want else f" (want {want!r})"))
+
+# A swipe kept while a rough decode holds the earlier words (`hold_words`): the next decode must show it, with no
+# hold tried. An earlier hold compared touch ids only. It then tried to keep the old text, failed, and decoded
+# again ("lost"): one search wasted.
+h = Hand().swipe("rotate").tap(" ").swipe("the").tap(" ").swipe("now").tap(" ").tap("an")
+for k, e in enumerate(h.events):
+    e["t"] = k + 1
+dec.decode(h.events, [], False, session="test-kept", final=False)
+h.events[4]["typed"] = "hwp"
+got = dec.decode(h.events, [], False, session="test-kept", final=False)
+ok = "hwp" in got["text"].lower().split() and got["held"] is None
+bad += not ok
+print(f"{'ok  ' if ok else 'FAIL'} a swipe kept during a hold: {got['text']!r} (held {got['held']})")
+
+# The rule may change a word: the judge reads the period too, so a one-word message can change. It must
+# not make the words worse in all, measured against the text the user wanted (kb/yardstick.py). One send may get
+# worse: in one send, a near-tie between two words that the period tipped. A check on each send failed on it while
+# the rule made 4 sends better.
+changed = words_changed = worse = better = n = 0
+errors = [0, 0]
+for s in yardstick.sends():
+    live = [e for e in s["events"] if not e.get("deleted")]
+    if not quick_spaces(live, dec.cfg["dot_ms"]):
+        continue
+    n += 1
+    dec.cfg["dot_ms"] = 0
+    off = dec.decode(live, s["context"], s["shorthand"])["text"]
+    dec.cfg["dot_ms"] = 1000
+    on = dec.decode(live, s["context"], s["shorthand"])["text"]
+    if on != off:
+        changed += 1
+        words_changed += yardstick.norm(on) != yardstick.norm(off)
+        errs = [yardstick.word_errors(yardstick.norm(t), yardstick.norm(s["ref"]))[0] for t in (off, on)]
+        worse += errs[1] > errs[0]
+        better += errs[1] < errs[0]
+        errors[0] += errs[0]
+        errors[1] += errs[1]
+        print(f"  send {s['ts']}: {off!r} -> {on!r} (word errors {errs[0]} -> {errs[1]})")
+print(f"user's sends with two quick spaces: {n}; text changed in {changed}; words changed in {words_changed}; "
+      f"words better in {better}, worse in {worse}; word errors in the changed sends {errors[0]} -> {errors[1]}")
+bad += errors[1] > errors[0]
+sys.exit(1 if bad else 0)
