@@ -4,10 +4,8 @@
 
 Close Enough is an iPhone keyboard that lets you type fast without aiming. You tap or swipe roughly where the
 letters are, and the keyboard works out the text you meant. It decodes the whole message rather than one word at a
-time, and it runs entirely on the phone.
-
-The animation replays scripted, deliberately sloppy touches in the iOS Simulator. The strip above the keys shows
-the touches read literally, and the message box shows what the keyboard decoded.
+time.
+It runs entirely on the phone, keeping all of your typing fully private.
 
 This is a personal project in active development. It is not on the App Store yet, it handles English only, and
 the build scripts assume an Apple silicon Mac.
@@ -42,9 +40,6 @@ type. The literal reading of a run of taps is always a candidate too, so a caref
 
 The Python code in `kb/` is the reference implementation. `ios/Decoder/` is the Swift port that runs inside the
 keyboard extension, and its `kbcheck` tool checks each part against the Python version.
-
-In the author's own measurements, the phone's decoder makes about 4.5% word errors (±0.4) on FUTO's swiped test
-sentences, and about 2.6% (±0.6) on 70 of the author's own sent messages.
 
 ## Building
 
