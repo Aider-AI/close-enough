@@ -2,7 +2,8 @@
 
 The touches come from kb/sim.py, the repo's rough simulator, with its default spread and a fixed seed. Words of
 three letters or fewer are tapped, longer words are swiped, and the comma and the full stop are taps. A swipe
-brings its own space, so a space tap goes only between a tapped word and the next tapped word, and after a comma.
+brings its own space, so a space tap goes only between a tapped word and the next tapped word, and after a comma
+or a full stop that is not the last.
 
 The simulator knows only the letter keys. On the real keyboard a touch on shift, delete, 123 or return presses that
 key, and a touch below or above the keys is lost. So a tap must land on a letter or punctuation key, and a swipe must
@@ -36,18 +37,20 @@ sys.path.insert(0, str(ROOT))
 
 from kb.sim import sim_swipe, sim_tap  # noqa: E402
 
-TEXT = "Typing this fast without aiming at the keys, and every word still comes out right."
-SEED = 15  # one whose touches the Python decoder reads exactly (--try)
+TEXT = "You can type or swipe really fast, without aiming at the keys. The right words will come out in the end."
+SEED = 3  # one whose touches the Python decoder reads exactly (--try)
 
-# The timing, in seconds. kb/sim.py gives swipe points 16 ms apart. A typist's taps can come 0.17 s apart, but the
-# replay sends one touch at a time, and each costs the test runner about 0.25 s more than the touch itself.
+# The timing, in seconds. A typist's taps can come 0.17 s apart, but the replay sends one touch at a time, and each
+# costs the test runner about 0.25 s more than the touch itself.
 TAP_HOLD = 0.07  # from touch-down to lift-off
 TAP_GAP = 0.30  # from one tap's touch-down to the next
 WORD_GAP = 0.30  # from a swipe's lift-off to the next touch, and before a swipe
-SWIPE_STEP = 0.016  # between swipe points, as kb/sim.py makes them
-# The test runner plays a path whose points are 16 ms apart in about 0.2 s, whatever its length; at 25 ms or more
-# apart it plays the path in real time. So a swipe keeps every second point, 32 ms apart, and the same speed.
-SWIPE_KEEP = 2
+SWIPE_STEP = 0.0123  # between the points that kb/sim.py makes, 0.15 key widths apart: about 12 key widths a second
+# The test runner seems to round each gap between a path's points up to whole 60 Hz frames: points 25 or 37 ms apart
+# play about a third slower, and points 16 ms apart play the whole path in about 0.2 s. So a swipe is resampled along
+# its path every 1/30 s, two frames, and its times are written 33.2 ms apart; 33.4 ms would round up to three frames.
+SWIPE_FRAME = 1 / 30
+SWIPE_FRAME_WRITTEN = 0.0332
 
 # The keyboard's geometry, for ios/Demo/DemoTests.m. The keys are layout.json's width and rows; the rest is
 # KeyboardViewController: the keyboard is at most 560 pt wide, the strip above the keys is 32 pt, and 2 pt are left
@@ -88,7 +91,7 @@ def plan(text: str) -> list[tuple[str, str]]:
         nxt = tokens[i + 1] if i + 1 < len(tokens) else None
         if tok in ",.":
             out.append(("tap", tok))
-            if tok == "," and nxt:
+            if nxt:
                 out.append(("tap", " "))
         elif len(tok) > 3:
             out.append(("swipe", tok.lower()))
@@ -111,11 +114,13 @@ def touches(text: str, seed: int) -> list[dict]:
             out.append({"kind": "tap", "what": what, "start": round(t, 4), "pts": pts})
             # A tap's next touch is timed from this touch-down, as a typist's taps overlap in rhythm.
         else:
-            raw = draw(lambda: sim_swipe(what, rng), lambda p: p[0][:2])
-            keep = list(range(0, len(raw), SWIPE_KEEP))
-            if keep[-1] != len(raw) - 1:
-                keep.append(len(raw) - 1)
-            pts = [[round(raw[i][0], 4), round(raw[i][1], 4), round(i * SWIPE_STEP, 4)] for i in keep]
+            raw = np.array(draw(lambda: sim_swipe(what, rng), lambda p: p[0][:2]))
+            t_raw = np.arange(len(raw)) * SWIPE_STEP
+            # The last frame may come a few ms after the path ends; the finger rests on the last point until then.
+            frames = np.arange(int(np.ceil(t_raw[-1] / SWIPE_FRAME - 1e-9)) + 1) * SWIPE_FRAME
+            xs, ys = np.interp(frames, t_raw, raw[:, 0]), np.interp(frames, t_raw, raw[:, 1])
+            pts = [[round(float(x), 4), round(float(y), 4), round(k * SWIPE_FRAME_WRITTEN, 4)]
+                   for k, (x, y) in enumerate(zip(xs, ys))]
             out.append({"kind": "swipe", "what": what, "start": round(t, 4), "pts": pts})
             t += pts[-1][2]
         last = kind
