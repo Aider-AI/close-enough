@@ -319,10 +319,22 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         let before = textDocumentProxy.documentContextBeforeInput ?? ""
         let after = textDocumentProxy.documentContextAfterInput ?? ""
         if before.isEmpty && after.isEmpty {
-            endMessage("cleared")  // the app sent the message, or the field was cleared
+            endMessage(movingField() ? "switch" : "cleared")  // "cleared": the app sent the message, or cleared it
         } else if !fieldMatches() {
             endMessage("moved")
         }
+    }
+
+    /// Whether iOS is moving the input to another field. For about 15 ms after a tap on another field, iOS shows an
+    /// empty field with no document id (seen in Contacts). The message then ends as a "switch", not as a send. When
+    /// an app sends a message and empties its field, the id stays. The message ends either way, so only the Debug
+    /// build's log tells the two apart.
+    private func movingField() -> Bool {
+        #if KB_DEV
+        return docID().isEmpty
+        #else
+        return false
+        #endif
     }
 
     // MARK: touches (KeysViewDelegate)
