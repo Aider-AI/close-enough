@@ -10,8 +10,9 @@
 #    keyboard on;
 # 4. opens the thread with John Appleseed, one of the Simulator's sample contacts, records the screen, and replays the
 #    touches (ios/Demo/DemoTests.m);
-# 5. cuts the recording from just before the first touch to a little after the last, cuts out the empty band between
-#    the thread's title and the message box, and writes the WebP.
+# 5. cuts the recording from just before the first touch to a little after the last, keeps the screen from a little
+#    above the message box down, puts it on a card with round corners and a grey border (scripts/demo_card.py), and
+#    writes the WebP.
 # The run's record (the text the field ended with, the times, the commit) goes to ios/build/demo/run.json.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -34,10 +35,13 @@ rm -rf "$work"/frames
 # The thread: the start of its name in Messages' list. A new message would need a recipient, and Messages on the
 # Simulator shows any recipient as a blank "No Name" chip. A thread's title shows the number, not the name.
 thread="+1 (888) 555-1212"
-# The empty band between the thread's title and the message box at its tallest is cut out, but for these margins,
-# in points. The WebP is then shorter than the screen.
-below_title=12
+# The WebP shows only the message box and the keyboard: the screen from this many points above the box, at its
+# tallest, down. The thread's title and the status bar above are cut off.
 above_box=16
+# The card's corners copy the keyboard's bottom corners. On an iPhone 17 under iOS 26 these are circles of 57.6 pt,
+# measured on a recording: a circle fits the keyboard's edge there to 0.4 px at 600 px wide.
+corner=57.6
+border=2   # pixels of the card's grey border, in the WebP
 fps=15
 lead=0.6   # seconds of the empty field before the first touch
 hold=2.5   # seconds of the finished message after the last touch
@@ -89,28 +93,30 @@ wait $rec || true
 start=$(sed -n 's/.*DEMO_REPLAY_START \([0-9.]*\).*/\1/p' "$work/test.log")
 end=$(sed -n 's/.*DEMO_REPLAY_END \([0-9.]*\).*/\1/p' "$work/test.log")
 result=$(sed -n 's/.*DEMO_RESULT \(.*\)$/\1/p' "$work/test.log")
-read -r title_bottom box_top <<< "$(sed -n 's/.*DEMO_LAYOUT \([0-9.]*\) \([0-9.]*\).*/\1 \2/p' "$work/test.log")"
+box_top=$(sed -n 's/.*DEMO_BOX_TOP \([0-9.]*\).*/\1/p' "$work/test.log")
 ss=$(uv run python -c "print(f'{$start - $t0 - $lead:.3f}')")
 dur=$(uv run python -c "print(f'{$end - $start + $lead + $hold:.3f}')")
-# The band to cut out, in pixels of the recording (3 per point); none without a title.
-read -r cut_from cut_to <<< "$(uv run python -c "
-a, b = $title_bottom + $below_title, $box_top - $above_box
-print(*(round(3 * a), round(3 * b)) if $title_bottom > 0 and b > a else (0, 0))")"
+# Where the crop starts, in pixels of the recording (3 per point); the WebP's height; the corners' radius in the WebP.
+IFS=x read -r raw_w raw_h <<< "$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$work/raw.mov")"
+read -r top height radius <<< "$(uv run python -c "
+top = round(3 * ($box_top - $above_box))
+scale = $width / $raw_w
+print(top, 2 * round(($raw_h - top) * scale / 2), round(3 * $corner * scale, 2))")"
 
-# Cut in time, cut out the band, scale; then one PNG per frame, and img2webp joins them.
+# Cut in time, crop, scale, and put each frame on the card; then one PNG per frame, and img2webp joins them.
 mkdir -p "$work/frames"
-band="null"
-[ "$cut_to" -gt "$cut_from" ] && band="split[a][b];[a]crop=iw:$cut_from:0:0[top];[b]crop=iw:ih-$cut_to:0:$cut_to[low];[top][low]vstack"
 ffmpeg -loglevel error -ss "$ss" -t "$dur" -i "$work/raw.mov" \
-  -vf "$band,fps=$fps,scale=$width:-2:flags=lanczos" "$work/frames/%04d.png"
+  -vf "crop=iw:ih-$top:0:$top,fps=$fps,scale=$width:$height:flags=lanczos" -f rawvideo -pix_fmt rgb24 - |
+  uv run python scripts/demo_card.py --size "${width}x$height" --radius "$radius" --border "$border" |
+  ffmpeg -loglevel error -f rawvideo -pix_fmt rgba -s "${width}x$height" -r "$fps" -i - "$work/frames/%04d.png"
 mkdir -p "$(dirname "$out")"
 img2webp -loop 0 -lossy -q 75 -m 6 -d $((1000 / fps)) "$work"/frames/*.png -o "$out" > /dev/null
 frames=$(ls "$work"/frames | wc -l | tr -d ' ')
 size=$(stat -f %z "$out")
 
-uv run python - "$work" "$out" "$udid" "$result" "$ss" "$dur" "$frames" "$size" "$cut_from" "$cut_to" <<'EOF'
+uv run python - "$work" "$out" "$udid" "$result" "$ss" "$dur" "$frames" "$size" "$top" "$width" "$height" <<'EOF'
 import json, subprocess, sys, time
-work, out, udid, result, ss, dur, frames, size, cut_from, cut_to = sys.argv[1:]
+work, out, udid, result, ss, dur, frames, size, top, width, height = sys.argv[1:]
 touches = json.load(open(f"{work}/touches.json"))
 rec = {
     "made": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -120,7 +126,7 @@ rec = {
     "simulator": udid, "text": touches["text"], "seed": touches["seed"], "result": result,
     "python_decode": touches.get("python_decode"), "cut_start_s": float(ss), "cut_s": float(dur),
     "frames": int(frames), "webp": out, "webp_bytes": int(size),
-    "band_cut_px": [int(cut_from), int(cut_to)],
+    "crop_top_px": int(top), "webp_size": [int(width), int(height)],
 }
 json.dump(rec, open(f"{work}/run.json", "w"), indent=1)
 print(f"wanted:  {rec['text']}")

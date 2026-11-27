@@ -122,11 +122,8 @@
 
     [NSThread sleepForTimeInterval:2.0];  // the last decode settles
     NSLog(@"DEMO_RESULT %@", field.value);
-    // Where the thread's title ends and the message box, at its tallest, begins: scripts/demo.sh cuts out the empty
-    // band between them. A new message has no title, and logs 0.
-    XCUIElement *title = messages.buttons[@"ConversationTitle"];
-    double titleBottom = title.exists ? CGRectGetMaxY(title.frame) : 0;
-    NSLog(@"DEMO_LAYOUT %.1f %.1f", titleBottom, field.frame.origin.y);
+    // The top of the message box at its tallest: scripts/demo.sh keeps only the screen from a little above it down.
+    NSLog(@"DEMO_BOX_TOP %.1f", field.frame.origin.y);
 }
 
 @end
