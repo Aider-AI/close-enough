@@ -43,7 +43,11 @@ settings:
       # The app group that the app and the keyboard share, for per-user learning.
       KB_APP_GROUP: group.$(BUNDLE_ID_PREFIX).KeyboardLab
     Release:
-      BUNDLE_ID_PREFIX: ${KB_BUNDLE_ID_PREFIX}.store
+      # The Release build can have its own team and bundle IDs: KB_RELEASE_TEAM_ID and KB_RELEASE_BUNDLE_ID_PREFIX
+      # in .env. A free team keeps the IDs that it registers, so a paid team that uploads to App Store Connect needs
+      # new ones. scripts/ios.sh defaults them to APPLE_TEAM_ID and to KB_BUNDLE_ID_PREFIX with ".store" added.
+      DEVELOPMENT_TEAM: ${KB_RELEASE_TEAM_ID}
+      BUNDLE_ID_PREFIX: ${KB_RELEASE_BUNDLE_ID_PREFIX}
       # Empty, so that no value from the environment reaches a Release bundle (scripts/ios.sh checks it).
       KB_SERVER_URL: ""
       KB_APP_GROUP: ""

@@ -11,6 +11,8 @@
 # The values from .env (.env.example lists them; a variable already set in the shell wins):
 # - APPLE_TEAM_ID: the signing team, for a phone;
 # - KB_BUNDLE_ID_PREFIX: the start of the bundle IDs, for a phone (a Simulator build uses local.closeenough);
+# - KB_RELEASE_TEAM_ID, KB_RELEASE_BUNDLE_ID_PREFIX: the Release build's team and start of bundle IDs, if they
+#   differ (empty: APPLE_TEAM_ID, and KB_BUNDLE_ID_PREFIX with ".store" added);
 # - KB_SERVER_URL: the Debug build's log server (empty: http://127.0.0.1:8000);
 # - KB_USER_JUDGE=required: a Debug build without your own judge in data/phone/ is an error, not a warning.
 # --demo also builds the README demo's UI test (ios/Demo), for scripts/demo.sh: `scripts/ios.sh sim --release --demo`.
@@ -29,7 +31,7 @@ for a in "$@"; do
   esac
 done
 set -- ${args[@]+"${args[@]}"}
-for k in APPLE_TEAM_ID KB_BUNDLE_ID_PREFIX KB_SERVER_URL KB_USER_JUDGE; do
+for k in APPLE_TEAM_ID KB_BUNDLE_ID_PREFIX KB_RELEASE_TEAM_ID KB_RELEASE_BUNDLE_ID_PREFIX KB_SERVER_URL KB_USER_JUDGE; do
   if [ -z "${!k:-}" ] && [ -f .env ]; then
     printf -v "$k" '%s' "$(sed -n "s/^$k=//p" .env | tail -1)"
   fi
@@ -43,11 +45,16 @@ if [ -z "$KB_BUNDLE_ID_PREFIX" ]; then
   [ "${1:-sim}" = device ] && { echo "KB_BUNDLE_ID_PREFIX is not set: add a prefix of your own to .env" >&2; exit 1; }
   export KB_BUNDLE_ID_PREFIX=local.closeenough
 fi
+: "${KB_RELEASE_TEAM_ID:=$APPLE_TEAM_ID}"
+: "${KB_RELEASE_BUNDLE_ID_PREFIX:=$KB_BUNDLE_ID_PREFIX.store}"
+export KB_RELEASE_TEAM_ID KB_RELEASE_BUNDLE_ID_PREFIX
 (cd ios && xcodegen generate --quiet)
 dest='generic/platform=iOS Simulator'
 extra=()
 if [ "${1:-sim}" = device ]; then
-  [ -n "$APPLE_TEAM_ID" ] || { echo "APPLE_TEAM_ID is not set: add it to .env" >&2; exit 1; }
+  team=APPLE_TEAM_ID
+  [ "$config" = Release ] && team=KB_RELEASE_TEAM_ID
+  [ -n "${!team}" ] || { echo "$team is not set: add it to .env" >&2; exit 1; }
   dest='generic/platform=iOS'
   extra=(-allowProvisioningUpdates)
   if [ -n "${2:-}" ]; then
