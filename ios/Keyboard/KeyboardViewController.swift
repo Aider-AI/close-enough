@@ -99,6 +99,13 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     private var editPending = false  // a burst has started and is not yet logged
     private static let editQuietMs = 500
     private static let editSpan = 80  // the characters of the field logged on each side of the cursor
+    // The field that the keyboard types into. iOS does not name the host app. It gives an id for the text input
+    // (documentIdentifier) and the field's traits. A "field" record goes to the log when the keyboard appears, and
+    // when the id changes while the keyboard is up (logField).
+    private var shownNow = false  // between viewDidAppear and viewWillDisappear
+    private var fieldDoc = ""  // the document id in the last "field" record
+    private var msgDoc = ""  // the document id and the traits at the start of the message being typed
+    private var msgTraits: [String: String] = [:]
     #endif
     private var shown = ""  // what this message has put before the cursor, `sep` included
     private var decodes: [(ids: [Int], text: String)] = []  // this message's decodes, oldest first
@@ -285,12 +292,17 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         drawBar(animated: false)  // the system takes away layer animations while the keyboard is hidden
         LocalDecoder.shared.preload()
         #if KB_DEV
+        shownNow = true
+        logField("appear")
         client.sendOutbox()  // the log's batches that waited for the server (Outbox, ios/Shared/Client.swift)
         #endif
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        #if KB_DEV
+        shownNow = false
+        #endif
         down = []
         logEdit()
         endMessage("dismissed")
@@ -298,6 +310,9 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
 
     override func textDidChange(_ textInput: (any UITextInput)?) {
         super.textDidChange(textInput)
+        #if KB_DEV
+        if shownNow && docID() != fieldDoc { logField("switch") }  // the app moved the input to another field
+        #endif
         keys.returnLabel = returnLabel()
         noteEdit()
         guard !shown.isEmpty else { return render() }
@@ -453,6 +468,10 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         before = String(text.suffix(Self.beforeMax))
         after = String((textDocumentProxy.documentContextAfterInput ?? "").prefix(Self.afterMax))
         msgID = String(UUID().uuidString.prefix(8)).lowercased()
+        #if KB_DEV
+        msgDoc = docID()
+        msgTraits = traits()
+        #endif
     }
 
     private func backspace() {
@@ -640,13 +659,94 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         editLast = state
         var rec: [String: Any] = [
             "kind": "edit", "source": Self.simulator ? "ios-sim" : "ios", "session": session,
-            "deleted": deleted, "selected": selected, "before": before, "after": after,
+            "deleted": deleted, "selected": selected, "before": before, "after": after, "doc": docID(),
             "ts": Date().timeIntervalSince1970,
         ]
         if let m = prevMsg { rec["prev"] = m }
         queue(rec)
         #endif
     }
+
+    #if KB_DEV
+    /// Logs the field that the keyboard types into: "appear" when the keyboard appears, "switch" when the document
+    /// id changes while it is up. A waiting "edit" record goes to the log first. In the Simulator, the id changes
+    /// each time the keyboard appears, even in the same field. So a reader compares the text around the cursor too.
+    private func logField(_ why: String) {
+        logEdit()
+        let p = textDocumentProxy
+        fieldDoc = docID()
+        queue([
+            "kind": "field", "source": Self.simulator ? "ios-sim" : "ios", "session": session, "why": why,
+            "doc": fieldDoc, "traits": traits(),
+            "before": String((p.documentContextBeforeInput ?? "").suffix(Self.editSpan)),
+            "after": String((p.documentContextAfterInput ?? "").prefix(Self.editSpan)),
+            "ts": Date().timeIntervalSince1970,
+        ])
+    }
+
+    /// The id of the text input, short as a message id is. iOS gives a new one for a new text input.
+    private func docID() -> String { String(textDocumentProxy.documentIdentifier.uuidString.prefix(8)).lowercased() }
+
+    /// The field's traits, as the app set them. A trait that the app does not give is left out.
+    private func traits() -> [String: String] {
+        let p = textDocumentProxy
+        var t: [String: String] = [:]
+        if let k = p.keyboardType {
+            t["keyboard"] = switch k {
+            case .default: "default"
+            case .asciiCapable: "asciiCapable"
+            case .numbersAndPunctuation: "numbersAndPunctuation"
+            case .URL: "URL"
+            case .numberPad: "numberPad"
+            case .phonePad: "phonePad"
+            case .namePhonePad: "namePhonePad"
+            case .emailAddress: "emailAddress"
+            case .decimalPad: "decimalPad"
+            case .twitter: "twitter"
+            case .webSearch: "webSearch"
+            case .asciiCapableNumberPad: "asciiCapableNumberPad"
+            @unknown default: String(k.rawValue)
+            }
+        }
+        if let r = p.returnKeyType {
+            t["return"] = switch r {
+            case .default: "default"
+            case .go: "go"
+            case .google: "google"
+            case .join: "join"
+            case .next: "next"
+            case .route: "route"
+            case .search: "search"
+            case .send: "send"
+            case .yahoo: "yahoo"
+            case .done: "done"
+            case .emergencyCall: "emergencyCall"
+            case .continue: "continue"
+            @unknown default: String(r.rawValue)
+            }
+        }
+        let content: UITextContentType? = p.textContentType ?? nil
+        if let c = content { t["content"] = c.rawValue }
+        if let a = p.autocorrectionType {
+            t["autocorrect"] = switch a {
+            case .default: "default"
+            case .no: "no"
+            case .yes: "yes"
+            @unknown default: String(a.rawValue)
+            }
+        }
+        if let a = p.autocapitalizationType {
+            t["autocap"] = switch a {
+            case .none: "none"
+            case .words: "words"
+            case .sentences: "sentences"
+            case .allCharacters: "allCharacters"
+            @unknown default: String(a.rawValue)
+            }
+        }
+        return t
+    }
+    #endif
 
     private func endMessage(_ reason: String) {
         #if KB_DEV
@@ -655,7 +755,9 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
             // Only a message that was sent is a "send" (the yardstick reads those); the others are kept as "end".
             let sent = (reason == "return" || reason == "cleared") && !text.isEmpty
             // "end_before" and "end_after" are the field around the cursor now: after a "moved" end, the cursor's
-            // new place. "prev" names the message logged before this one, so a fix finds the message it fixes.
+            // new place. "doc" and "traits" are the field at the message's start, and "end_doc" the field now: a
+            // "moved" end with a new "end_doc" went to another field. "prev" names the message logged before this
+            // one, so a fix finds the message it fixes.
             var rec: [String: Any] = [
                 "kind": !sent ? "end" : Self.simulator ? "test" : "send",
                 "source": Self.simulator ? "ios-sim" : "ios", "end": reason, "session": session,
@@ -664,6 +766,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
                 "shorthand": false, "msg": msgID, "after": after,
                 "end_before": String((textDocumentProxy.documentContextBeforeInput ?? "").suffix(Self.beforeMax)),
                 "end_after": String((textDocumentProxy.documentContextAfterInput ?? "").prefix(Self.afterMax)),
+                "doc": msgDoc, "traits": msgTraits, "end_doc": docID(),
             ]
             if let p = prevMsg {
                 rec["prev"] = p
