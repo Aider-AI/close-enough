@@ -12,6 +12,9 @@ It runs entirely on the phone, keeping all of your typing fully private.
 This is a beta project in active development. It is not on the App Store yet, it handles English only, and
 the build scripts assume an Apple silicon Mac.
 
+To try it, [join the TestFlight beta](https://testflight.apple.com/join/WcNzD8pv) on an iPhone running iOS 27 or
+later.
+
 ## How it decodes
 
 Two models share the work. A small **reader** turns touches into candidate words, and a small language model,
