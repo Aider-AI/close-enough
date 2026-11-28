@@ -1,16 +1,16 @@
 # Close Enough
 
-<img src="docs/demo.webp" align="right" width="280" hspace="12" alt="The keyboard typing into Messages. The strip above the keys fills with garbled text while the message box fills with the intended sentence.">
-
 Close Enough is an iPhone keyboard that lets you type fast without aiming. You tap or swipe roughly where the
 letters are, and the keyboard works out the text you meant. It decodes the whole message rather than one word at a
 time.
 It runs entirely on the phone, keeping all of your typing fully private.
 
+<p align="center">
+  <img src="docs/demo.webp" width="280" alt="The keyboard typing into Messages. The strip above the keys fills with garbled text while the message box fills with the intended sentence.">
+</p>
+
 This is a beta project in active development. It is not on the App Store yet, it handles English only, and
 the build scripts assume an Apple silicon Mac.
-
-<br clear="right">
 
 ## How it decodes
 
