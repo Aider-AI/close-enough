@@ -9,7 +9,8 @@
 #   scripts/ios.sh ipa                         a Release archive, signed for App Store Connect, in ios/build/export.
 #   scripts/ios.sh upload                      the same archive, sent to App Store Connect for TestFlight. It needs a
 #                                              clean tree, and an app record with the Release bundle ID.
-#     Both sign with the Release team, which must be a paid team, and upload as the Apple ID signed in to Xcode.
+#     Both sign with the Release team, which must be a paid team. They use the App Store Connect API key in .env
+#     (ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_PATH; scripts/testflight.py), or else the Apple ID signed in to Xcode.
 #     Each archive gets a new build number, the UTC time, because App Store Connect takes a build number only once.
 # With no flag it builds Debug: the developer's own keyboard, with the typing log and the server (KB_DEV,
 # ios/project.yml). --release builds Release: the keyboard for other people, with no network and no Full Access.
@@ -45,7 +46,8 @@ esac
 # A build for a phone: it needs a signing team.
 phone=yes
 [ "$mode" = sim ] && phone=
-for k in APPLE_TEAM_ID KB_BUNDLE_ID_PREFIX KB_RELEASE_TEAM_ID KB_RELEASE_BUNDLE_ID_PREFIX KB_SERVER_URL KB_USER_JUDGE; do
+for k in APPLE_TEAM_ID KB_BUNDLE_ID_PREFIX KB_RELEASE_TEAM_ID KB_RELEASE_BUNDLE_ID_PREFIX KB_SERVER_URL KB_USER_JUDGE \
+    ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_PATH; do
   if [ -z "${!k:-}" ] && [ -f .env ]; then
     printf -v "$k" '%s' "$(sed -n "s/^$k=//p" .env | tail -1)"
   fi
@@ -142,8 +144,15 @@ if [ "$action" = archive ]; then
 </plist>
 EOF
   rm -rf ios/build/export
+  # With an API key, the export needs no Apple ID in Xcode, whose sign-in can expire.
+  auth=()
+  if [ -n "$ASC_KEY_ID" ]; then
+    auth=(-authenticationKeyPath "${ASC_KEY_PATH:-$HOME/.appstoreconnect/private_keys/AuthKey_$ASC_KEY_ID.p8}"
+          -authenticationKeyID "$ASC_KEY_ID")
+    [ -z "$ASC_ISSUER_ID" ] || auth+=(-authenticationKeyIssuerID "$ASC_ISSUER_ID")
+  fi
   xcodebuild -exportArchive -archivePath "$archive" -exportOptionsPlist "$options" -exportPath ios/build/export \
-    -allowProvisioningUpdates
+    -allowProvisioningUpdates ${auth[@]+"${auth[@]}"}
   version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")
   build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist")
   echo "$mode: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist") $version ($build), commit $commit"

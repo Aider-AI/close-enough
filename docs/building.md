@@ -69,6 +69,19 @@ paid developer team. `upload` also needs an app record with the Release bundle I
 uncommitted changes. A free team keeps the bundle IDs it registers, so a Release build first made on a free team
 needs new IDs on the paid one. `KB_RELEASE_TEAM_ID` and `KB_RELEASE_BUNDLE_ID_PREFIX` in `.env` set them.
 
+The upload signs in as the Apple ID in Xcode's Accounts settings, and that sign-in can expire. An App Store Connect
+API key avoids it. Make a team key with the App Manager role (App Store Connect, Users and Access, Integrations),
+save its `.p8` file as `~/.appstoreconnect/private_keys/AuthKey_<key ID>.p8`, and put `ASC_KEY_ID` and
+`ASC_ISSUER_ID` in `.env`. Then `upload` uses the key, and the same key hands the build to testers:
+
+```bash
+uv run python scripts/testflight.py status
+uv run python scripts/testflight.py release --notes "What to test in this build"
+```
+
+`release` waits until App Store Connect has processed the uploaded build, sets its "What to Test" text, adds it to
+the external beta group, and sends it to Beta App Review if it needs that.
+
 ## The Debug build's log server
 
 `kb/server.py` receives the Debug build's log and appends it to `data/log/<date>.jsonl`. It decodes nothing.
