@@ -174,10 +174,10 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     private static let fixMax = 5  // a flick left goes through the first fixMax spans of the cheap order
 
     // Other words for a word in the field, as the system keyboard shows them (KBDecoder, Alternatives.swift). While
-    // the user selects one word, or the cursor is right after a word, and no message is being typed, the strip shows
-    // other words for it. A tap on one puts it in place of the word. `recent` keeps the touches of the last few
-    // messages, so that a word that this keyboard typed gets the other readings of its own touches. Any other word
-    // gets words near its spelling.
+    // one word is selected, or the cursor sits right after a word with more text after the cursor, and no message
+    // is being typed, the strip shows other words for it. A tap on one puts it in place of the word. `recent` keeps
+    // the touches of the last few messages, so that a word that this keyboard typed gets the other readings of its
+    // own touches. Any other word gets words near its spelling.
     private struct Recent {
         let msg: String
         let events: Data  // the touches, as the decoder reads them
@@ -890,14 +890,17 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         return s
     }
 
-    /// The word that ends at the cursor, with nothing selected. A tap on a word in the field puts the cursor there.
-    /// The characters are as in selectedWord, with a letter or a digit just before the cursor and none just after it:
-    /// a cursor inside a word gives nothing. A quote or a dash at the start is not part of the word.
+    /// The word that ends at the cursor, with nothing selected and more text after the cursor.
+    /// A tap on a word in the field puts the cursor there. At the end of the text, the cursor is where the user types
+    /// on, so the strip keeps the line there. The characters are as in selectedWord, with a letter or a digit just
+    /// before the cursor and none just after it: a cursor inside a word gives nothing. A quote or a dash at the start
+    /// is not part of the word.
     private func cursorWord() -> String? {
         let p = textDocumentProxy
-        let field = p.documentContextBeforeInput ?? ""
-        guard (p.selectedText ?? "").isEmpty, let last = field.last, last.isLetter || last.isNumber else { return nil }
-        if let next = p.documentContextAfterInput?.first, next.isLetter || next.isNumber { return nil }
+        let field = p.documentContextBeforeInput ?? "", rest = p.documentContextAfterInput ?? ""
+        guard (p.selectedText ?? "").isEmpty, rest.contains(where: { !$0.isWhitespace }),
+              let last = field.last, last.isLetter || last.isNumber else { return nil }
+        if let next = rest.first, next.isLetter || next.isNumber { return nil }
         let run = field.reversed().prefix { $0.isLetter || $0.isNumber || "'’-".contains($0) }
         guard run.count <= 40 else { return nil }
         var w = String(run.reversed())
