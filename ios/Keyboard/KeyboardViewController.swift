@@ -173,6 +173,27 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     private var fixCommitDue = false
     private static let fixMax = 5  // a flick left goes through the first fixMax spans of the cheap order
 
+    // Other words for a selected word, as the system keyboard shows them (KBDecoder, Alternatives.swift). While the
+    // user selects one word in the field and no message is being typed, the strip shows other words for it. A tap on
+    // one puts it in place of the selection. `recent` keeps the touches of the last few messages, so that a word that
+    // this keyboard typed gets the other readings of its own touches. Any other word gets words near its spelling.
+    private struct Recent {
+        let msg: String
+        let events: Data  // the touches, as the decoder reads them
+        let before: String
+        var text: String  // the message as it is in the field; a pick changes it
+    }
+    private var recent: [Recent] = []
+    private static let recentMax = 8
+    private struct Pick {
+        let word: String, before: String, after: String  // the selection, and the field around it
+        var from: (msg: String, start: Int, end: Int)?  // the recent message with the word, and the word's characters in it
+        var alts: [String]?  // nil while the decoder works
+        var route = "", ms = 0.0  // for the typing log: what gave the words, and how long it took
+    }
+    private var pick: Pick?
+    private var pickCells: [(word: String, x0: CGFloat, x1: CGFloat)] = []  // the words as drawn in the strip
+
     private var fixCount: Int { min(fixGot?.res.spans.count ?? 0, Self.fixMax) }
 
     /// Span i can be shown: it is decoded, it changes the message, and no earlier span gave its text. With anchors,
@@ -281,6 +302,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         super.selectionDidChange(textInput)
         if shown.isEmpty { render() }
         noteEdit()
+        checkSelection()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -291,6 +313,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         render()
         drawBar(animated: false)  // the system takes away layer animations while the keyboard is hidden
         LocalDecoder.shared.preload()
+        checkSelection()
         #if KB_DEV
         shownNow = true
         logField("appear")
@@ -306,6 +329,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         down = []
         logEdit()
         endMessage("dismissed")
+        pick = nil
     }
 
     override func textDidChange(_ textInput: (any UITextInput)?) {
@@ -313,6 +337,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         #if KB_DEV
         defer { checkField() }  // after the message's end below, so that the old field's piece is logged first
         #endif
+        defer { checkSelection() }  // after the message's end below: a selection ends the message being typed
         keys.returnLabel = returnLabel()
         noteEdit()
         guard !shown.isEmpty else { return render() }
@@ -342,6 +367,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     func touchBegan(layer: String, point: [Double]) -> TouchEvent {
         stopExact()
         LocalDecoder.shared.warm()
+        pick = nil  // the touches type over the selection
         idle?.cancel()  // a finger is down, so the message is not finished: no exact decode yet
         closeForCursor()
         if !events.isEmpty && !fieldMatches() { endMessage("moved") }
@@ -835,7 +861,168 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         }
         client.flush()  // the message's records, in one upload
         #endif
+        keepRecent()
         resetMessage()
+    }
+
+    // MARK: other words for a selected word
+
+    /// Keeps the ended message's touches and text for checkSelection.
+    private func keepRecent() {
+        let text = String(shown.dropFirst(sep.count)).replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression)
+        guard !text.isEmpty, let data = try? JSONSerialization.data(withJSONObject: liveEvents.map { $0.json() }) else { return }
+        recent.removeAll { $0.msg == msgID }
+        recent.append(Recent(msg: msgID, events: data, before: before, text: text))
+        if recent.count > Self.recentMax { recent.removeFirst() }
+    }
+
+    /// The selection, if it is one word: letters, digits, apostrophes and hyphens, with at least one letter.
+    private func selectedWord() -> String? {
+        let s = textDocumentProxy.selectedText ?? ""
+        guard !s.isEmpty, s.count <= 40, s.contains(where: \.isLetter),
+              s.allSatisfy({ $0.isLetter || $0.isNumber || "'’-".contains($0) }) else { return nil }
+        return s
+    }
+
+    /// Called when the text or the selection changes. A new selection of one word, with no message being typed, asks
+    /// the decoder for other words; any other change takes them away.
+    private func checkSelection() {
+        guard liveEvents.isEmpty, !fixing, let word = selectedWord() else {
+            if pick != nil {
+                pick = nil
+                render()
+            }
+            return
+        }
+        let p = textDocumentProxy
+        let before = p.documentContextBeforeInput ?? "", after = p.documentContextAfterInput ?? ""
+        if let old = pick, old.word == word, old.before == before, old.after == after { return }
+        pick = Pick(word: word, before: before, after: after, from: findRecent(word, before, after))
+        render()
+        askAlternatives()
+    }
+
+    /// The recent message that the selection is in, newest first, with the selection's characters in its text. The
+    /// field must show the message's text on both sides of the word, as far as the proxy shows the field.
+    private func findRecent(_ word: String, _ before: String, _ after: String) -> (msg: String, start: Int, end: Int)? {
+        let b = Self.plain(before), a = Self.plain(after), w = Array(Self.plain(word))
+        for r in recent.reversed() {
+            let t = Array(Self.plain(r.text))
+            guard w.count <= t.count else { continue }
+            for s in 0...(t.count - w.count) where Array(t[s..<(s + w.count)]) == w {
+                let e = s + w.count
+                if s > 0 && (t[s - 1].isLetter || t[s - 1].isNumber) { continue }  // inside a longer word
+                if e < t.count && (t[e].isLetter || t[e].isNumber) { continue }
+                let tb = String(t[..<s]), ta = String(t[e...])
+                if (b.hasSuffix(tb) || (!b.isEmpty && tb.hasSuffix(b))) && (a.hasPrefix(ta) || (!a.isEmpty && ta.hasPrefix(a))) {
+                    return (r.msg, s, e)
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Which white-space-separated word of `text` holds character `at`, and how many words the text has.
+    private static func wordIndex(_ text: String, _ at: Int) -> (k: Int, n: Int)? {
+        var n = 0, inWord = false, k: Int?
+        for (i, c) in text.enumerated() {
+            if c.isWhitespace {
+                inWord = false
+                continue
+            }
+            if !inWord { inWord = true; n += 1 }
+            if i == at { k = n - 1 }
+        }
+        return k.map { ($0, n) }
+    }
+
+    /// A word in the case of the selection: all capitals, a capital first letter, or as the decoder gave it.
+    private static func matchCase(_ w: String, _ like: String) -> String {
+        let letters = like.filter(\.isLetter)
+        if letters.count > 1 && letters.allSatisfy(\.isUppercase) { return w.uppercased() }
+        if like.first?.isUppercase == true { return w.prefix(1).uppercased() + w.dropFirst() }
+        return w
+    }
+
+    private func askAlternatives() {
+        guard let p = pick else { return }
+        let r = p.from.flatMap { f in recent.first { $0.msg == f.msg } }
+        let kn = p.from.flatMap { f in r.flatMap { Self.wordIndex($0.text, f.start) } }
+        Task { [weak self] in
+            guard let self else { return }
+            let got = try? await LocalDecoder.shared.alternatives(
+                word: p.word, events: kn == nil ? nil : r?.events, k: kn?.k ?? 0, n: kn?.n ?? 0, before: r?.before ?? "",
+                spellBefore: String(p.before.suffix(Self.beforeMax)), session: self.session)
+            guard var cur = self.pick, cur.word == p.word, cur.before == p.before, cur.after == p.after, cur.alts == nil
+            else { return }
+            var alts: [String] = []
+            for w in got?.result.words ?? [] {
+                let c = Self.matchCase(w, p.word)
+                if c != p.word && !alts.contains(c) { alts.append(c) }
+            }
+            cur.alts = alts
+            cur.route = got?.result.from ?? "failed"
+            cur.ms = got?.ms ?? 0
+            self.pick = cur
+            self.render()
+            #if KB_DEV
+            self.logPick(cur, nil)
+            #endif
+        }
+    }
+
+    /// A tap on the strip while it shows other words: the nearest one goes in place of the selection.
+    private func pickTapped(_ x: CGFloat) {
+        guard let p = pick, (textDocumentProxy.selectedText ?? "") == p.word,
+              let hit = pickCells.min(by: { abs(($0.x0 + $0.x1) / 2 - x) < abs(($1.x0 + $1.x1) / 2 - x) }) else { return }
+        textDocumentProxy.insertText(hit.word)
+        if let f = p.from, let i = recent.firstIndex(where: { $0.msg == f.msg }) {
+            let t = Array(recent[i].text)
+            recent[i].text = String(t[..<f.start]) + hit.word + String(t[f.end...])
+        }
+        #if KB_DEV
+        logPick(p, hit.word)
+        #endif
+        pick = nil
+        render()
+    }
+
+    #if KB_DEV
+    /// The typing log gets an "alts" record when the strip shows other words, and a "pick" record when the user taps
+    /// one. "msg" names the message that typed the word, if the keyboard still had its touches.
+    private func logPick(_ p: Pick, _ used: String?) {
+        var rec: [String: Any] = [
+            "kind": used == nil ? "alts" : "pick", "source": Self.simulator ? "ios-sim" : "ios", "session": session,
+            "word": p.word, "alts": p.alts ?? [], "route": p.route, "ms": (p.ms * 10).rounded() / 10,
+            "before": String(p.before.suffix(Self.editSpan)), "after": String(p.after.prefix(Self.editSpan)),
+            "doc": docID(), "ts": Date().timeIntervalSince1970,
+        ]
+        if let used { rec["used"] = used }
+        if let m = p.from?.msg { rec["msg"] = m }
+        queue(rec)
+    }
+    #endif
+
+    /// The strip while a selected word has other words: each in blue, apart, best first, as many as fit.
+    private func pickLine(_ alts: [String]) -> NSAttributedString {
+        let font = UIFont.systemFont(ofSize: 16, weight: .medium)
+        let gap = "   │   "
+        let out = NSMutableAttributedString()
+        func width(_ t: String) -> CGFloat { (t as NSString).size(withAttributes: [.font: font]).width }
+        let room = stripW > 0 ? stripW : 300
+        var x: CGFloat = 0
+        for w in alts {
+            let lead = out.length == 0 ? "" : gap
+            if x + width(lead + w) > room { break }
+            if !lead.isEmpty {
+                out.append(NSAttributedString(string: lead, attributes: [.font: font, .foregroundColor: UIColor.tertiaryLabel]))
+                x += width(lead)
+            }
+            out.append(NSAttributedString(string: w, attributes: [.font: font, .foregroundColor: Palette.accent]))
+            pickCells.append((w, x, x + width(w)))
+            x += width(w)
+        }
+        return out
     }
 
     #if KB_DEV
@@ -1310,7 +1497,8 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
 
     private func json(_ obj: [String: Any]) -> Data { (try? JSONSerialization.data(withJSONObject: obj)) ?? Data() }
 
-    /// The strip: the note if there is one, else the line up to the cursor. The text before the message is grey.
+    /// The strip: the note if there is one, else the other words for a selected word (pickLine), else the line up to
+    /// the cursor. The text before the message is grey.
     /// The message shows as the keys hit, before any decode: each tap's nearest key, and each swipe's own word ("~"
     /// until the server has read it). So a backspace visibly takes the last touch away, even when the decoded text
     /// stays the same. Past the message's start, the cursor goes on through the grey text that backspace deletes.
@@ -1324,6 +1512,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         }
         stripW = status.bounds.width
         stripCells = []
+        pickCells = []
         #if KB_DEV
         guard hasFullAccess else { status.text = Self.noFullAccess; return }
         #endif
@@ -1335,6 +1524,10 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         }
         if fixing {
             status.attributedText = fixLine()
+            return
+        }
+        if liveEvents.isEmpty, let alts = pick?.alts, !alts.isEmpty {
+            status.attributedText = pickLine(alts)
             return
         }
         let font = UIFont.monospacedSystemFont(ofSize: 15, weight: .regular)
@@ -1477,9 +1670,10 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     /// word is the run of letter taps around the nearest letter within 14 pt, and the server gets each letter as
     /// "typed". For a swipe, it is the swipe's own word, which the server gets as the swipe's "typed". A second tap
     /// gives the word back to the decoder. A swipe that the server has not read yet ("~") and the grey text before
-    /// the message can't be kept.
+    /// the message can't be kept. While the strip shows other words for a selected word, a tap picks one instead.
     @objc private func stripTapped(_ g: UITapGestureRecognizer) {
         let x = g.location(in: status).x
+        if !pickCells.isEmpty { return pickTapped(x) }
         var best: (d: CGFloat, e: TouchEvent)?
         for c in stripCells {
             guard let e = c.event, isLetterTap(e) || (e.type == "swipe" && (e.kept ?? e.word) != nil) else { continue }

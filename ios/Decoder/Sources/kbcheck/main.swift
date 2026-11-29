@@ -481,6 +481,76 @@ if args.count == 6, args[1] == "fix" {
     if !more.isEmpty { print(String(format: "  a next span on request: p50 %.0f ms, p90 %.0f ms, max %.0f ms", q(more, 0.5), q(more, 0.9), more.max()!)) }
     exit(0)
 }
+//   swift run -c release kbcheck alts data/phone kb/layout.json data/phone/judge.gguf data/phone/decode-cases-sends.json [N]
+// The other words that the keyboard shows for a selected word (Alternatives.swift). First, made-up typos with a known
+// answer, from the spelling. Then each word of the last exact decode of the first N messages (all by default), from
+// the touches and from the spelling, with the time each takes on the Mac. Each word is asked right after the
+// message's exact decode, as when the user selects one word of a message just typed. No Python version exists to compare with.
+if args.count == 6 || args.count == 7, args[1] == "alts" {
+    let dir = URL(fileURLWithPath: args[2])
+    let lex = try Lexicon(url: dir.appendingPathComponent("lexicon.bin"))
+    let b = LatticeBuilder(lex: lex, layers: try Layer.load(URL(fileURLWithPath: args[3])),
+                           cases: try CaseTable(url: dir.appendingPathComponent("case_forms.tsv")),
+                           spellLex: try spellLex(dir, lex))
+    let judge = try LlamaJudge(gguf: args[4])
+    let dec = TouchDecoder(builder: b, judge: judge)
+    let f = try JSONDecoder().decode(DFile.self, from: Data(contentsOf: URL(fileURLWithPath: args[5])))
+    let known: [(before: String, typo: String, want: String)] = [
+        ("I will see you at ", "teh", "the"), ("Did you ", "recieve", "receive"), ("Can you come ", "wiht", "with"),
+        ("That was really ", "fun", "fun"), ("Can you call me ", "latr", "later"), ("I think ", "its", "it's"),
+        ("See you ", "tomorow", "tomorrow"), ("I am running ", "lste", "late"),
+    ]
+    var hits = 0
+    for c in known {
+        let got = try dec.alternatives(spelling: c.typo, before: c.before, session: "alts")?.map(\.word) ?? []
+        // A right word is never its own alternative: "fun" checks that the list then holds other words.
+        let ok = c.typo == c.want ? !got.isEmpty && !got.contains(c.want) : got.contains(c.want)
+        if ok { hits += 1 }
+        print("  \(ok ? "ok " : "BAD") \(c.before)[\(c.typo)] -> \(got)")
+    }
+    print("made-up typos: \(hits) of \(known.count) as expected")
+    var touchMs: [Double] = [], spellMs: [Double] = [], words = 0, noTouch = 0, empty = 0
+    var toks: [Double] = [], llamaMs: [Double] = []  // the judge's tokens and time for each word from the touches
+    var leaks = 0  // calls after which the judge held rows that the session does not keep
+    for m in f.messages.prefix(args.count == 7 ? Int(args[6])! : f.messages.count) {
+        guard let r = m.requests.last(where: { $0.final }) else { continue }
+        let live = r.ev.map { m.touches[$0] }
+        let read: (Touch) -> SwipeRead = { e in
+            let s = m.swipes[e.sw!]
+            return (s.cands.map { ($0.word, $0.ev) }, s.spelled)
+        }
+        func typed() throws -> String {  // the session as it is when the message is done: its exact decode
+            try dec.decode(live, context: [], session: "alts", final: true, before: r.before) { read(live[$0]) }.text
+        }
+        let ws = try typed().split(separator: " ").map(String.init)
+        for (i, w) in ws.enumerated() {
+            words += 1
+            if i > 0 { _ = try typed() }
+            let t0 = Date(), (k0, j0) = (judge.tokensFed, judge.runMs)
+            let got = try dec.alternatives(live, word: i, words: ws.count, current: w, before: r.before, session: "alts", read: read)
+            touchMs.append(1000 * Date().timeIntervalSince(t0))
+            toks.append(Double(judge.tokensFed - k0))
+            llamaMs.append(judge.runMs - j0)
+            if got == nil { noTouch += 1 } else if got!.isEmpty { empty += 1 }
+            if judge.liveRows != dec.keptRows { leaks += 1 }
+            let bare = String(w.filter { $0.isLetter || $0.isNumber || $0 == "'" || $0 == "’" })
+            guard !bare.isEmpty else { continue }
+            let t1 = Date()
+            _ = try dec.alternatives(spelling: bare, before: r.before + ws[..<i].map { $0 + " " }.joined(), session: "alts")
+            spellMs.append(1000 * Date().timeIntervalSince(t1))
+            if judge.liveRows != dec.keptRows { leaks += 1 }
+        }
+    }
+    print("\(words) words: from the touches, \(words - noTouch - empty) with other words, \(empty) with none, \(noTouch) not one word arc")
+    if !touchMs.isEmpty {
+        print(String(format: "  on the Mac: from the touches p50 %.0f ms, p90 %.0f ms, max %.0f ms; from the spelling p50 %.0f ms, p90 %.0f ms, max %.0f ms",
+                     q(touchMs, 0.5), q(touchMs, 0.9), touchMs.max()!, q(spellMs, 0.5), q(spellMs, 0.9), spellMs.max() ?? 0))
+        print(String(format: "  from the touches, judge tokens p50 %.0f, p90 %.0f, max %.0f; time in llama.cpp p50 %.0f ms, p90 %.0f ms",
+                     q(toks, 0.5), q(toks, 0.9), toks.max()!, q(llamaMs, 0.5), q(llamaMs, 0.9)))
+    }
+    print("  calls after which the judge held rows that the session does not keep: \(leaks); the pool was full \(judge.fulls) times")
+    exit(hits == known.count && leaks == 0 ? 0 : 1)
+}
 guard args.count == 4, args[1] == "taps" else { print("usage: kbcheck taps LEXICON CASES | tapmodel LAYOUT CASES"); exit(2) }
 let t0 = Date()
 let lex = try Lexicon(url: URL(fileURLWithPath: args[2]))

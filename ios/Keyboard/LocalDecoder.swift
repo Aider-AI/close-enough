@@ -237,6 +237,27 @@ extension LocalDecoder {
     }
 }
 
+extension LocalDecoder {
+    /// Other words for a word that the user selected (KBDecoder, Alternatives.swift). From the touches of the message
+    /// that typed it, if the keyboard still has them: `events`, with the word as word k of the message's n words.
+    /// Else, or if the touches give none, from the word's spelling, after `spellBefore`. `from` says which gave them.
+    func alternatives(word: String, events: Data?, k: Int, n: Int, before: String, spellBefore: String,
+                      session: String) async throws -> (result: (words: [String], from: String), ms: Double) {
+        try await timed {
+            guard let dec = self.loaded(), let reader = self.reader else { throw Failure(what: self.failureText ?? "no decoder") }
+            if let events, let all = try? JSONDecoder().decode([Touch].self, from: events) {
+                let live = all.filter { $0.deleted != true }
+                if let got = try dec.alternatives(live, word: k, words: n, current: word, before: before, session: session,
+                                                  read: { self.cachedRead($0, reader, dec) }), !got.isEmpty {
+                    return (got.map(\.word), "touches")
+                }
+            }
+            let got = try dec.alternatives(spelling: word, before: spellBefore, session: session) ?? []
+            return (got.map(\.word), "spelling")
+        }
+    }
+}
+
 /// The decoder's thread: one job at a time, at QoS userInteractive, set on the thread itself.
 /// llama.cpp's thread pool is made on it and takes its QoS. On a system queue the judge ran 5 times slower.
 /// Between jobs it can spin for a while, to keep the chip's clock up (LocalDecoder.warm).

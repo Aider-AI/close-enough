@@ -193,6 +193,8 @@ struct HomeView: View {
                 body: "The strip above the keys shows the keys you hit. The line under it pulses orange while the text is still updating."),
             Tip(symbol: "lock", title: "Keep a word as you typed it",
                 body: "Tap the word in the strip. Tap it again to let the keyboard fix it."),
+            Tip(symbol: "character.cursor.ibeam", title: "Swap a word",
+                body: "Double-tap a word in your text. The strip shows other words it could be. Tap one to swap it in."),
             Tip(symbol: "arrow.up.left", title: "Fix words afterwards",
                 body: "Flick left from the space bar, retype any wrong word and it will get fixed. Flick right to accept and continue typing."),
         ]

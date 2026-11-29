@@ -141,6 +141,12 @@ public final class TouchDecoder {
     var sess: SearchMemory?
     var fit = LatticeBuilder.Session(), fitID: String?
     var shown: (id: String, ids: [String], nodes: [(Int, String, Bool)])?
+    /// The last search's hypotheses at the end of the message, best first (Alternatives.swift reads them).
+    var lastBeam: [Hyp] = []
+    /// The lattices and best paths of the last few exact decodes, newest last, for the other words of a word that
+    /// the user selects (Alternatives.swift). The key is the touches' ids and the text before the message.
+    var exact: [(key: String, best: Hyp, lat: [[Arc]])] = []
+    static let exactMax = 8
 
     public init(builder: LatticeBuilder, judge: Judge) { self.builder = builder; self.judge = judge }
 
@@ -227,6 +233,7 @@ public final class TouchDecoder {
                     for node in mem.rows.keys.filter({ !touched.contains($0) }) { unref(mem.rows.removeValue(forKey: node)!) }
                     if mem.lp.count > 200_000 { mem.lp.removeAll() }
                 }
+                lastBeam = beamNow
                 return beamNow.first ?? Hyp("", false, "", 0, 0, -1e18)
             }
             if beamNow.isEmpty || arcs[i].isEmpty {
@@ -438,6 +445,12 @@ public final class TouchDecoder {
             }
         }
         if session != nil { fit = fitNow }
+        if final {
+            let key = Self.exactKey(live, before)
+            exact.removeAll { $0.key == key }
+            exact.append((key, best, lat))
+            if exact.count > Self.exactMax { exact.removeFirst() }
+        }
         if let session {
             var nodes = [(live.count, best.text, best.space)], h = best
             while let b = h.back {
