@@ -173,10 +173,11 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     private var fixCommitDue = false
     private static let fixMax = 5  // a flick left goes through the first fixMax spans of the cheap order
 
-    // Other words for a selected word, as the system keyboard shows them (KBDecoder, Alternatives.swift). While the
-    // user selects one word in the field and no message is being typed, the strip shows other words for it. A tap on
-    // one puts it in place of the selection. `recent` keeps the touches of the last few messages, so that a word that
-    // this keyboard typed gets the other readings of its own touches. Any other word gets words near its spelling.
+    // Other words for a word in the field, as the system keyboard shows them (KBDecoder, Alternatives.swift). While
+    // the user selects one word, or the cursor is right after a word, and no message is being typed, the strip shows
+    // other words for it. A tap on one puts it in place of the word. `recent` keeps the touches of the last few
+    // messages, so that a word that this keyboard typed gets the other readings of its own touches. Any other word
+    // gets words near its spelling.
     private struct Recent {
         let msg: String
         let events: Data  // the touches, as the decoder reads them
@@ -186,12 +187,17 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     private var recent: [Recent] = []
     private static let recentMax = 8
     private struct Pick {
-        let word: String, before: String, after: String  // the selection, and the field around it
+        let word: String, before: String, after: String  // the word, and the field around it
         var from: (msg: String, start: Int, end: Int)?  // the recent message with the word, and the word's characters in it
+        var cursor = false  // the word ends at the cursor, and nothing is selected
         var alts: [String]?  // nil while the decoder works
         var route = "", ms = 0.0  // for the typing log: what gave the words, and how long it took
+        func same(_ o: Pick) -> Bool { word == o.word && before == o.before && after == o.after && cursor == o.cursor }
     }
     private var pick: Pick?
+    // A cursor drag, a held backspace and a swap's own edits each move the cursor many times in a row. The decoder
+    // gets the word only after the cursor stays this long, so a run of moves asks it once.
+    private static let pickWaitMs = 150
     private var pickCells: [(word: String, x0: CGFloat, x1: CGFloat)] = []  // the words as drawn in the strip
 
     private var fixCount: Int { min(fixGot?.res.spans.count ?? 0, Self.fixMax) }
@@ -884,10 +890,26 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         return s
     }
 
-    /// Called when the text or the selection changes. A new selection of one word, with no message being typed, asks
-    /// the decoder for other words; any other change takes them away.
+    /// The word that ends at the cursor, with nothing selected. A tap on a word in the field puts the cursor there.
+    /// The characters are as in selectedWord, with a letter or a digit just before the cursor and none just after it:
+    /// a cursor inside a word gives nothing. A quote or a dash at the start is not part of the word.
+    private func cursorWord() -> String? {
+        let p = textDocumentProxy
+        let field = p.documentContextBeforeInput ?? ""
+        guard (p.selectedText ?? "").isEmpty, let last = field.last, last.isLetter || last.isNumber else { return nil }
+        if let next = p.documentContextAfterInput?.first, next.isLetter || next.isNumber { return nil }
+        let run = field.reversed().prefix { $0.isLetter || $0.isNumber || "'’-".contains($0) }
+        guard run.count <= 40 else { return nil }
+        var w = String(run.reversed())
+        while let f = w.first, "'’-".contains(f) { w.removeFirst() }
+        return w.contains(where: \.isLetter) ? w : nil
+    }
+
+    /// Called when the text or the selection changes. With no message being typed, a selection of one word or a
+    /// cursor right after a word asks the decoder for other words for it; any other change takes them away.
     private func checkSelection() {
-        guard liveEvents.isEmpty, !fixing, let word = selectedWord() else {
+        let sel = selectedWord(), cur = sel == nil ? cursorWord() : nil
+        guard liveEvents.isEmpty, !fixing, let word = sel ?? cur else {
             if pick != nil {
                 pick = nil
                 render()
@@ -895,9 +917,11 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
             return
         }
         let p = textDocumentProxy
-        let before = p.documentContextBeforeInput ?? "", after = p.documentContextAfterInput ?? ""
-        if let old = pick, old.word == word, old.before == before, old.after == after { return }
-        pick = Pick(word: word, before: before, after: after, from: findRecent(word, before, after))
+        let field = p.documentContextBeforeInput ?? "", after = p.documentContextAfterInput ?? ""
+        let before = cur == nil ? field : String(field.dropLast(word.count))
+        let new = Pick(word: word, before: before, after: after, from: findRecent(word, before, after), cursor: cur != nil)
+        if let old = pick, old.same(new) { return }
+        pick = new
         render()
         askAlternatives()
     }
@@ -949,12 +973,12 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         let r = p.from.flatMap { f in recent.first { $0.msg == f.msg } }
         let kn = p.from.flatMap { f in r.flatMap { Self.wordIndex($0.text, f.start) } }
         Task { [weak self] in
-            guard let self else { return }
+            try? await Task.sleep(for: .milliseconds(KeyboardViewController.pickWaitMs))
+            guard let self, let now = self.pick, now.same(p), now.alts == nil else { return }
             let got = try? await LocalDecoder.shared.alternatives(
                 word: p.word, events: kn == nil ? nil : r?.events, k: kn?.k ?? 0, n: kn?.n ?? 0, before: r?.before ?? "",
                 spellBefore: String(p.before.suffix(Self.beforeMax)), session: self.session)
-            guard var cur = self.pick, cur.word == p.word, cur.before == p.before, cur.after == p.after, cur.alts == nil
-            else { return }
+            guard var cur = self.pick, cur.same(p), cur.alts == nil else { return }
             var alts: [String] = []
             for w in got?.result.words ?? [] {
                 let c = Self.matchCase(w, p.word)
@@ -971,11 +995,19 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         }
     }
 
-    /// A tap on the strip while it shows other words: the nearest one goes in place of the selection.
+    /// A tap on the strip while it shows other words: the nearest one goes in place of the word. A selection is
+    /// replaced as it stands; a word before the cursor is deleted first.
     private func pickTapped(_ x: CGFloat) {
-        guard let p = pick, (textDocumentProxy.selectedText ?? "") == p.word,
+        let px = textDocumentProxy
+        guard let p = pick,
               let hit = pickCells.min(by: { abs(($0.x0 + $0.x1) / 2 - x) < abs(($1.x0 + $1.x1) / 2 - x) }) else { return }
-        textDocumentProxy.insertText(hit.word)
+        if p.cursor {
+            guard (px.selectedText ?? "").isEmpty, (px.documentContextBeforeInput ?? "").hasSuffix(p.word) else { return }
+            for _ in 0..<p.word.count { px.deleteBackward() }
+        } else {
+            guard (px.selectedText ?? "") == p.word else { return }
+        }
+        px.insertText(hit.word)
         if let f = p.from, let i = recent.firstIndex(where: { $0.msg == f.msg }) {
             let t = Array(recent[i].text)
             recent[i].text = String(t[..<f.start]) + hit.word + String(t[f.end...])
@@ -985,6 +1017,9 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         #endif
         pick = nil
         render()
+        // iOS tells the keyboard nothing of its own edits, so the new word gets its other words from here. Among
+        // them is the word it replaced, so a second tap can swap it back.
+        checkSelection()
     }
 
     #if KB_DEV
@@ -999,6 +1034,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         ]
         if let used { rec["used"] = used }
         if let m = p.from?.msg { rec["msg"] = m }
+        if p.cursor { rec["cursor"] = true }  // the word was before the cursor, not selected
         queue(rec)
     }
     #endif
@@ -1497,12 +1533,14 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
 
     private func json(_ obj: [String: Any]) -> Data { (try? JSONSerialization.data(withJSONObject: obj)) ?? Data() }
 
-    /// The strip: the note if there is one, else the other words for a selected word (pickLine), else the line up to
-    /// the cursor. The text before the message is grey.
+    /// The strip: the note if there is one, else the other words for a word in the field (pickLine), else the line
+    /// around the cursor. The text before the message and the text after the cursor are grey.
     /// The message shows as the keys hit, before any decode: each tap's nearest key, and each swipe's own word ("~"
     /// until the server has read it). So a backspace visibly takes the last touch away, even when the decoded text
     /// stays the same. Past the message's start, the cursor goes on through the grey text that backspace deletes.
     /// Words kept as typed are blue. When the line is too long, its start gives way to "…": the cursor stays in view.
+    /// The text after the cursor runs on to the strip's end, and then gives way to "…". When there is text after the
+    /// cursor, the text before it gets at most two thirds of the strip, so that the words after the cursor show too.
     private func render() {
         defer {
             showSettle()
@@ -1534,17 +1572,21 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         func width(_ t: String) -> CGFloat { (t as NSString).size(withAttributes: [.font: font]).width }
         let cells = lineCells()
         let widths = cells.map { width($0.ch) }
+        let tail = afterLine().map { String($0) }
+        let tailWidths = tail.map(width)
+        let tailNeed = tailWidths.reduce(0, +)
         let room = stripW > 0 ? stripW : 300
-        let ellipsis = width("…")
-        var start = cells.count, used = width("▏")
-        while start > 0 && used + widths[start - 1] <= room {
+        let ellipsis = width("…"), caret = width("▏")
+        let headRoom = tail.isEmpty ? room : max(room * 2 / 3, room - tailNeed)  // for the text up to the cursor
+        var start = cells.count, used = caret
+        while start > 0 && used + widths[start - 1] <= headRoom {
             used += widths[start - 1]
             start -= 1
         }
         let cut = start > 0
         if cut {
             used += ellipsis
-            while start < cells.count && used > room {
+            while start < cells.count && used > headRoom {
                 used -= widths[start]
                 start += 1
             }
@@ -1562,7 +1604,26 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
             x += widths[k]
         }
         out.append(NSAttributedString(string: "▏", attributes: [.font: font, .foregroundColor: Palette.accent]))
+        x += caret
+        var end = tail.count
+        if x + tailNeed > room {
+            end = 0
+            var w = x + ellipsis
+            while end < tail.count && w + tailWidths[end] <= room {
+                w += tailWidths[end]
+                end += 1
+            }
+        }
+        let grey: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor.secondaryLabel]
+        if end > 0 { out.append(NSAttributedString(string: tail[..<end].joined(), attributes: grey)) }
+        if end < tail.count { out.append(NSAttributedString(string: "…", attributes: grey)) }
         status.attributedText = out
+    }
+
+    /// The rest of the cursor's line after the cursor: the field's, or the message's `after` while a message is live.
+    private func afterLine() -> Substring {
+        let text = liveEvents.isEmpty ? (textDocumentProxy.documentContextAfterInput ?? "") : after
+        return text.prefix { !$0.isNewline }.prefix(80)
     }
 
     /// The state of the text in the field, for the bar along the bottom of the strip.
