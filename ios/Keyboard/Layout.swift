@@ -64,7 +64,7 @@ final class TouchEvent {
     let layer: String
     var type = "tap"
     var pts: [[Double]]
-    let t: Int64  // wall clock at touch-down, in ms since 1970; a fixed touch keeps its old one
+    let t: Int64  // wall clock at touch-down, in ms since 1970
     var deleted = false
     var deletedAt: Int64?
     var shift: String?  // the shift key when the touch began: "once" or "lock" (kb/decoder.py, shifted)
@@ -72,14 +72,12 @@ final class TouchEvent {
     /// server gets it as "typed", and the word is then exactly that (kb/decoder.py, Touches.as_typed and kept_word).
     var kept: String?
     var word: String?  // a swipe's own word, from the server's reply ("swipes"), for the readout
-    var fixed = false  // a word that the retype fix made: a kept swipe of the touches it replaced (kb/fix.py)
-    var held = false  // a word that a fix kept as it was (kb/fix.py, HOLD): the strip shows it as plain text
 
-    init(id: Int, layer: String, pts: [[Double]], t: Int64? = nil) {
+    init(id: Int, layer: String, pts: [[Double]]) {
         self.id = id
         self.layer = layer
         self.pts = pts
-        self.t = t ?? Int64(Date().timeIntervalSince1970 * 1000)
+        self.t = Int64(Date().timeIntervalSince1970 * 1000)
     }
 
     func json() -> [String: Any] {
@@ -91,8 +89,6 @@ final class TouchEvent {
         }
         if let shift { d["shift"] = shift }
         if let kept { d["typed"] = kept }
-        if fixed { d["fixed"] = true }
-        if held { d["held"] = true }
         return d
     }
 }

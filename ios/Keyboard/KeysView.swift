@@ -13,8 +13,7 @@ protocol KeysViewDelegate: AnyObject {
     /// The finger in cursor mode moved by `n` characters (negative: to the left).
     func cursorMoved(_ n: Int)
     /// A flick that began in the bottom row (KeysView.flickKeys): `left` if it ended to the left of where it began.
-    /// Its touch `e` is not a key press; `e` is nil when the flick began on the 123 key, which makes no event. Left
-    /// starts the retype fix (and picks the next span); right ends it.
+    /// Its touch `e` is not a key press; `e` is nil when the flick began on the 123 key, which makes no event.
     func spaceFlick(left: Bool, _ e: TouchEvent?)
 }
 

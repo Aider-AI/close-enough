@@ -193,13 +193,6 @@ final class LocalDecoder: @unchecked Sendable {
 }
 
 extension LocalDecoder {
-    struct FixBody: Decodable {
-        let session: String?
-        let events: [Touch]
-        let retype: [Touch]
-        let before: String?
-    }
-
     /// One job on the decoder's thread, with the time it took.
     private func timed<T>(_ job: @escaping () throws -> T) async throws -> (result: T, ms: Double) {
         try await withCheckedThrowingContinuation { done in
@@ -212,27 +205,6 @@ extension LocalDecoder {
                     done.resume(throwing: error)
                 }
             }
-        }
-    }
-
-    /// The retype fix (KBDecoder, Fix.swift): the spans that the retype may replace, best first, with the first one
-    /// decoded. The decodes use the typing session's memory, so the text before the span costs little.
-    func fix(_ body: Data) async throws -> (result: FixResult, ms: Double) {
-        try await timed {
-            guard let dec = self.loaded(), let reader = self.reader else { throw Failure(what: self.failureText ?? "no decoder") }
-            let req = try JSONDecoder().decode(FixBody.self, from: body)
-            return try dec.fixCandidates(req.events.filter { $0.deleted != true }, retype: req.retype.filter { $0.deleted != true },
-                                         before: req.before ?? "", session: req.session) { e in self.cachedRead(e, reader, dec) }
-        }
-    }
-
-    /// Decode span i of an earlier fix (Fix.swift, fixDecode), when the user flicks left to it.
-    func fixMore(_ res: FixResult, _ i: Int) async throws -> (result: FixResult, ms: Double) {
-        try await timed {
-            guard let dec = self.loaded(), let reader = self.reader else { throw Failure(what: self.failureText ?? "no decoder") }
-            var r = res
-            try dec.fixDecode(&r, i) { e in self.cachedRead(e, reader, dec) }
-            return r
         }
     }
 }

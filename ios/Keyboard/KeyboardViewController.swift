@@ -8,7 +8,7 @@ import UIKit
 /// - backspace marks the last touch deleted, so a tap takes one letter and a swipe takes one word.
 /// A message ends at return; when the field becomes empty (the app sent it); when the text before the cursor stops
 /// matching what the keyboard put there (after a cursor move or an edit); when the user holds the space bar to
-/// move the cursor; and when the keyboard goes away.
+/// move the cursor, or flicks right to take it to the end of the text; and when the keyboard goes away.
 final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     private let layout = Layout.load()
     private lazy var keys = KeysView(layout: layout)
@@ -158,21 +158,6 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
 
     private var liveEvents: [TouchEvent] { events.filter { !$0.deleted } }
 
-    // The retype fix (kb/fix.py; KBDecoder, Fix.swift). A flick left from the space bar starts it. The touches that
-    // follow are the retype, and the message's own touches wait. A flick right puts the fix in the field, and the
-    // cursor stays at the end. A second flick left shows the next span; a flick left or a backspace with no retype
-    // stops it.
-    private var fixing = false
-    private var retype: [TouchEvent] = []
-    private var fixSeq = 0  // counts changes to the retype
-    private var fixGot: (seq: Int, res: FixResult, ms: Double)?
-    private var fixBusy = false
-    private var fixPick = 0  // the shown span: an index into fixGot's spans
-    private var fixMoreMs: [Double] = []  // the spans decoded on request, for the typing log
-    private var fixIdle: Task<Void, Never>?
-    private var fixCommitDue = false
-    private static let fixMax = 5  // a flick left goes through the first fixMax spans of the cheap order
-
     // Other words for a word in the field, as the system keyboard shows them (KBDecoder, Alternatives.swift). While
     // one word is selected, or the cursor sits right after a word with more text after the cursor, and no message
     // is being typed, the strip shows other words for it. A tap on one puts it in place of the word. `recent` keeps
@@ -199,15 +184,6 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     // gets the word only after the cursor stays this long, so a run of moves asks it once.
     private static let pickWaitMs = 150
     private var pickCells: [(word: String, x0: CGFloat, x1: CGFloat)] = []  // the words as drawn in the strip
-
-    private var fixCount: Int { min(fixGot?.res.spans.count ?? 0, Self.fixMax) }
-
-    /// Span i can be shown: it is decoded, it changes the message, and no earlier span gave its text. With anchors,
-    /// a span can give the message back unchanged (the retype was the same words).
-    private func fixUsable(_ i: Int) -> Bool {
-        guard let res = fixGot?.res, i < res.spans.count, let t = res.spans[i].text, res.spans[i].events != nil else { return false }
-        return res.spans[i].raw != res.text && !res.spans[..<i].contains { $0.text == t }
-    }
 
     // MARK: view
 
@@ -388,7 +364,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
             e.shift = s
             if s == "once" { shift = nil }
         }
-        if fixing { retype.append(e) } else { events.append(e) }
+        events.append(e)
         down.insert(e.id)
         showSettle()
         return e
@@ -400,20 +376,19 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         if e.layer != "abc" && e.type == "tap" && keys.layerName == e.layer && [" ", "'"].contains(nearest(e)) {
             keys.layerName = "abc"
         }
-        if retype.contains(where: { $0 === e }) { fixChanged() } else if events.contains(where: { $0 === e }) { changed() }
+        if events.contains(where: { $0 === e }) { changed() }
     }
 
     func spaceFlick(left: Bool, _ e: TouchEvent?) {
         if let e {
-            let began = events.count == 1 && events[0] === e  // the flick began a message: there is nothing to fix
+            let began = events.count == 1 && events[0] === e  // the flick began a message: the flick was all of it
             down.remove(e.id)
             events.removeAll { $0 === e }
-            retype.removeAll { $0 === e }
             if began { resetMessage() }
         }
-        if left { flickLeft() } else { flickRight() }
-        // The touch-down stopped the idle timer. A flick that did not start a fix leaves the message as it was.
-        if !fixing && !liveEvents.isEmpty && finalSeq != seq { scheduleIdle() }
+        // The touch-down stopped the idle timer. A flick left does nothing, and leaves the message as it was.
+        if !liveEvents.isEmpty && finalSeq != seq { scheduleIdle() }
+        if !left { flickRight() }
         showSettle()
     }
 
@@ -522,7 +497,6 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     }
 
     private func backspace() {
-        if fixing { return fixBackspace() }
         guard let e = events.last(where: { !$0.deleted }) else {
             deleteOutside()  // no touches of this message left: delete the text before it
             render()
@@ -539,7 +513,6 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     }
 
     private func returnKey() {
-        if fixing { endFix("return") }
         let m = message
         Task { [weak self] in
             guard let self else { return }
@@ -676,7 +649,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     /// The field changed, or the cursor moved, with no message open: the "edit" record waits for a quiet spell.
     private func noteEdit() {
         #if KB_DEV
-        guard events.isEmpty && !fixing else { return }
+        guard events.isEmpty else { return }
         editPending = true
         editTask?.cancel()
         editTask = Task { [weak self] in
@@ -912,7 +885,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     /// cursor right after a word asks the decoder for other words for it; any other change takes them away.
     private func checkSelection() {
         let sel = selectedWord(), cur = sel == nil ? cursorWord() : nil
-        guard liveEvents.isEmpty, !fixing, let word = sel ?? cur else {
+        guard liveEvents.isEmpty, let word = sel ?? cur else {
             if pick != nil {
                 pick = nil
                 render()
@@ -1131,7 +1104,6 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
             if let last = events.map({ max($0.t, $0.deletedAt ?? 0) }).max() { d["since_touch_ms"] = now - last }
             d["shown"] = String(shown.dropFirst(sep.count))
             d["decoded"] = decodes.last?.text ?? ""
-            if fixing { d["retype"] = retype.filter { !$0.deleted }.count }
         } else if let m = prevMsg {
             d["after_msg"] = m
             d["since_end_ms"] = Int(Date().timeIntervalSince(prevEnd) * 1000)
@@ -1176,206 +1148,43 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         idle = nil
         literal = ""
         message += 1
-        fixing = false
-        retype = []
-        fixGot = nil
-        fixIdle?.cancel()
-        fixCommitDue = false
         render()
     }
 
-    // MARK: the retype fix
+    // MARK: the flick right
 
-    private func flickLeft() {
-        if !fixing {
-            guard !liveEvents.isEmpty, fieldMatches() else { return flash("Nothing to fix: the fix works on the text typed since the cursor last moved.") }
-            idle?.cancel()
-            fixing = true
-            retype = []
-            fixGot = nil
-            fixPick = 0
-            fixSeq += 1
-            return render()
-        }
-        if retype.allSatisfy(\.deleted) { return endFix("cancel") }
-        guard let got = fixGot, got.seq == fixSeq, !fixBusy else { return }  // the fix is still on its way
-        fixNext(from: fixPick)
-    }
-
-    /// Show the next span after span i that can be shown. A span that is not decoded yet is decoded first.
-    private func fixNext(from i: Int) {
-        guard let got = fixGot, fixCount > 0 else { return fixSettled() }
-        var j = i
-        for _ in 0..<fixCount {
-            j = (j + 1) % fixCount
-            if !got.res.spans[j].done { return fixMore(j) }
-            if fixUsable(j) {
-                fixPick = j
-                break
-            }
-        }
-        fixSettled()
-    }
-
-    /// The shown span is settled: put it in the field if the user flicked right while the fix was on its way.
-    private func fixSettled() {
-        if fixCommitDue { return commitFix() }
-        render()
-    }
-
-    /// Decode span j on the phone, then show it, or the next one if it gives nothing new.
-    private func fixMore(_ j: Int) {
-        guard let got = fixGot else { return }
-        fixBusy = true
-        render()
-        let s = fixSeq, m = message
-        Task { [weak self] in
-            let more = try? await LocalDecoder.shared.fixMore(got.res, j)
-            guard let self else { return }
-            self.fixBusy = false
-            guard m == self.message, self.fixing else { return }
-            if s != self.fixSeq { return self.runFix() }
-            guard let more else {
-                self.flash("The fix failed.")
-                return self.fixSettled()
-            }
-            self.fixGot = (s, more.result, got.ms)
-            self.fixMoreMs.append(more.ms)
-            if self.fixUsable(j) {
-                self.fixPick = j
-                return self.fixSettled()
-            }
-            self.fixNext(from: j)
-        }
-    }
-
+    /// A flick right from the space bar takes the cursor to the end of the text: back to where the user typed before
+    /// they moved into the text. An open message ends first, as for a hold on the space bar.
     private func flickRight() {
-        guard fixing else { return }
-        if retype.allSatisfy(\.deleted) { return endFix("empty") }
-        if let got = fixGot, got.seq == fixSeq, !fixBusy { return commitFix() }
-        fixCommitDue = true
-        runFix()
-        render()
-    }
-
-    private func fixBackspace() {
-        guard let e = retype.last(where: { !$0.deleted }) else { return endFix("cancel") }
-        e.deleted = true
-        e.deletedAt = Int64(Date().timeIntervalSince1970 * 1000)
-        fixChanged()
-    }
-
-    private func fixChanged() {
-        fixSeq += 1
-        fixGot = nil
-        fixPick = 0
-        render()
-        fixIdle?.cancel()
-        guard !retype.allSatisfy(\.deleted) else { return }
-        fixIdle = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(KeyboardViewController.idleMs))
-            guard let self, !Task.isCancelled else { return }
-            self.runFix()
-        }
-    }
-
-    /// One fix in flight. When it lands for an older retype, the newest retype goes next.
-    private func runFix() {
-        guard fixing, !fixBusy else { return }
-        let rt = retype.filter { !$0.deleted }
-        guard !rt.isEmpty else { return }
-        fixBusy = true
-        let s = fixSeq, m = message
-        let body = json(["session": session, "events": liveEvents.map { $0.json() }, "retype": rt.map { $0.json() },
-                         "before": before])
+        guard cursorReady, !(textDocumentProxy.documentContextAfterInput ?? "").isEmpty else { return }
+        let m = message
+        cursorReady = false
+        cursorDue = 0
         Task { [weak self] in
-            let got = try? await LocalDecoder.shared.fix(body)
             guard let self else { return }
-            self.fixBusy = false
-            guard m == self.message, self.fixing else { return }
-            if s != self.fixSeq { return self.runFix() }
-            guard let got else {
-                self.fixCommitDue = false
-                return self.flash("The fix failed.")
+            await self.awaitFinal(m)
+            guard m == self.message else {  // the message ended another way (the keyboard went away)
+                self.cursorReady = true
+                return
             }
-            self.fixGot = (s, got.result, got.ms)
-            self.fixPick = 0
-            self.fixMoreMs = []
-            if !self.fixUsable(0) { return self.fixNext(from: 0) }
-            self.fixSettled()
+            self.closeForCursor()
+            self.moveToEnd(after: nil, tries: 10)
         }
     }
 
-    /// Put the shown span's fix in the field. Its touches replace the message's. Every word is a kept swipe (HOLD), so
-    /// later decodes keep the message as the fix gave it. The fixed words show in blue; the others are "held".
-    private func commitFix() {
-        guard let got = fixGot else { return }
-        guard fixUsable(fixPick) else {
-            flash("No fix found.")
-            return endFix("none")
+    /// One step to the end of the text. The proxy gives the text after the cursor only in part, and it can lag a
+    /// move, so each step reads it again a moment later. A read that has not changed since the last move waits.
+    private func moveToEnd(after last: String?, tries: Int) {
+        let rest = textDocumentProxy.documentContextAfterInput ?? ""
+        guard !rest.isEmpty, tries > 0 else {
+            noteEdit()
+            return checkSelection()
         }
-        let sp = got.res.spans[fixPick]
-        let fresh: [TouchEvent] = sp.events!.map { t in
-            let e = TouchEvent(id: nextID, layer: t.layer ?? "abc", pts: t.pts, t: t.t.map { Int64($0) })
-            nextID += 1
-            e.type = t.type
-            e.shift = t.shift
-            e.kept = t.typed
-            if t.type == "swipe", let w = t.typed {
-                e.word = w
-                e.fixed = t.fixed == true
-                e.held = !e.fixed
-            }
-            return e
+        if rest != last { textDocumentProxy.adjustTextPosition(byCharacterOffset: rest.count) }
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(60))
+            self?.moveToEnd(after: rest, tries: tries - 1)
         }
-        logFix(committed: true, reason: "commit", old: events.map { $0.json() }, got: got, span: sp)
-        events = fresh
-        seq += 1
-        decodes = [(fresh.map(\.id), sp.text ?? "")]
-        decodedSeq = seq
-        finalSeq = seq
-        fixing = false
-        retype = []
-        fixGot = nil
-        fixCommitDue = false
-        apply(target())
-        render()
-    }
-
-    private func endFix(_ reason: String) {
-        if !retype.isEmpty { logFix(committed: false, reason: reason, old: events.map { $0.json() }, got: fixGot, span: nil) }
-        fixing = false
-        retype = []
-        fixGot = nil
-        fixIdle?.cancel()
-        fixCommitDue = false
-        render()
-    }
-
-    /// The fix goes to the typing log as its own record ("kind": "fix"): the message's touches before it, the
-    /// retype, the spans, and the one put in the field. It records a word that the user corrected. Debug build only.
-    private func logFix(committed: Bool, reason: String, old: @autoclosure () -> [[String: Any]],
-                        got: (seq: Int, res: FixResult, ms: Double)?, span: FixSpan?) {
-        #if KB_DEV
-        var rec: [String: Any] = [
-            "kind": "fix", "source": Self.simulator ? "ios-sim" : "ios", "session": session, "msg": msgID,
-            "committed": committed, "reason": reason, "events": old(), "retype": retype.map { $0.json() },
-            "before": before, "shown": shown, "pick": fixPick,
-        ]
-        if let got {
-            rec["ms"] = (got.ms * 10).rounded() / 10
-            rec["more_ms"] = fixMoreMs.map { ($0 * 10).rounded() / 10 }
-            rec["words"] = got.res.words
-            rec["nr"] = got.res.nr
-            rec["spans"] = got.res.spans.prefix(6).map { s -> [String: Any] in
-                ["k": s.k, "k2": s.k2, "a": s.a, "b": s.b, "rs": s.rs, "re": s.re, "p": s.p, "q": s.q, "pre": s.pre,
-                 "done": s.done, "score": s.score as Any, "text": s.text as Any]
-            }
-        }
-        if let span { rec["text"] = span.text ?? "" }
-        rec["ts"] = Date().timeIntervalSince1970
-        queue(rec)
-        #endif
     }
 
     private func flash(_ text: String) {
@@ -1387,49 +1196,6 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
             self.note = nil
             self.render()
         }
-    }
-
-    /// The strip in fix mode: the retype as the keys hit, then the proposed fix with a few words around it, the
-    /// changed words in blue, and which of the first fixMax spans it is ("2/5").
-    private func fixLine() -> NSAttributedString {
-        let font = UIFont.monospacedSystemFont(ofSize: 15, weight: .regular)
-        let bold = UIFont.monospacedSystemFont(ofSize: 15, weight: .bold)
-        let out = NSMutableAttributedString(string: "✎ ", attributes: [.font: font, .foregroundColor: Palette.accent])
-        func add(_ t: String, _ c: UIColor, _ f: UIFont? = nil) {
-            out.append(NSAttributedString(string: t, attributes: [.font: f ?? font, .foregroundColor: c]))
-        }
-        let rt = retype.filter { !$0.deleted }
-        if rt.isEmpty {
-            add("retype the wrong words", .secondaryLabel)
-            return out
-        }
-        guard let got = fixGot, got.seq == fixSeq else {
-            var keysHit = ""
-            for e in rt { keysHit += e.type == "swipe" ? (keysHit.isEmpty ? "" : " ") + "~ " : nearest(e) }
-            add(keysHit, .label)
-            add("▏", Palette.accent)
-            if fixBusy || fixCommitDue { add(" …", .secondaryLabel) }
-            return out
-        }
-        guard fixUsable(fixPick) else {
-            add(fixBusy ? "…" : "no fix found", .secondaryLabel)
-            return out
-        }
-        let k = fixPick, spans = got.res.spans
-        let was = String(shown.dropFirst(sep.count)).split(separator: " ").map(String.init)
-        let now = (spans[k].text ?? "").split(separator: " ").map(String.init)
-        var p = 0
-        while p < was.count && p < now.count && was[p] == now[p] { p += 1 }
-        var q = 0
-        while q < was.count - p && q < now.count - p && was[was.count - 1 - q] == now[now.count - 1 - q] { q += 1 }
-        let lead = now[max(0, p - 3)..<p], mid = now[p..<(now.count - q)], tail = now[(now.count - q)..<min(now.count, now.count - q + 2)]
-        if p > 3 { add("…", .secondaryLabel) }
-        if !lead.isEmpty { add(lead.joined(separator: " ") + " ", .secondaryLabel) }
-        add(mid.isEmpty ? "(no change)" : mid.joined(separator: " "), Palette.accent, bold)
-        if !tail.isEmpty { add(" " + tail.joined(separator: " "), .secondaryLabel) }
-        add("  \(k + 1)/\(fixCount)", .tertiaryLabel)
-        if fixBusy { add(" …", .secondaryLabel) }
-        return out
     }
 
     // MARK: decoding
@@ -1563,10 +1329,6 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
             ])
             return
         }
-        if fixing {
-            status.attributedText = fixLine()
-            return
-        }
         if liveEvents.isEmpty, let alts = pick?.alts, !alts.isEmpty {
             status.attributedText = pickLine(alts)
             return
@@ -1630,18 +1392,13 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     }
 
     /// The state of the text in the field, for the bar along the bottom of the strip.
-    /// - busy: a finger is down, or the exact decode of the touches so far is not in the field yet. In fix mode: the
-    ///   fix for the retype so far is not shown yet.
-    /// - done: nothing changes the text until the next touch. In fix mode: the shown fix is the one for the retype.
+    /// - busy: a finger is down, or the exact decode of the touches so far is not in the field yet.
+    /// - done: nothing changes the text until the next touch.
     /// - failed: the decode of the touches so far failed (the strip shows why).
     /// - none: no message is being typed.
     private enum Settle { case none, busy, done, failed }
 
     private func settleState() -> Settle {
-        if fixing {
-            if retype.allSatisfy(\.deleted) { return down.isEmpty ? .none : .busy }
-            return !down.isEmpty || fixBusy || fixCommitDue || fixGot?.seq != fixSeq ? .busy : .done
-        }
         if liveEvents.isEmpty { return .none }
         if !down.isEmpty { return .busy }
         if failedSeq == seq { return .failed }
@@ -1720,7 +1477,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
             afterSwipe = e.type == "swipe"
             text += gap + piece
             if !gap.isEmpty { out.append(Cell(ch: gap, color: .label)) }
-            let color = e.kept != nil && !e.held ? Palette.accent : UIColor.label
+            let color = e.kept != nil ? Palette.accent : UIColor.label
             out += piece.map { Cell(ch: String($0), color: color, event: e) }
         }
         return out
@@ -1746,7 +1503,6 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         }
         let live = liveEvents
         guard let hit = best?.e, let i = live.firstIndex(where: { $0 === hit }) else { return }
-        hit.held = false
         if hit.type == "swipe" {
             hit.kept = hit.kept == nil ? hit.word : nil
             changed()

@@ -194,9 +194,7 @@ struct HomeView: View {
             Tip(symbol: "lock", title: "Keep a word as you typed it",
                 body: "Tap the word in the strip. Tap it again to let the keyboard fix it."),
             Tip(symbol: "character.cursor.ibeam", title: "Swap a word",
-                body: "Double-tap a word in your text, or tap just after a word earlier in the text. The strip shows other words it could be. Tap one to swap it in."),
-            Tip(symbol: "arrow.up.left", title: "Fix words afterwards",
-                body: "Flick left from the space bar, retype any wrong word and it will get fixed. Flick right to accept and continue typing."),
+                body: "Double-tap a word in your text to see suggested replacements. Tap one to swap it in, then swipe right from the space bar to jump back to the end."),
         ]
     }
 

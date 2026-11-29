@@ -10,7 +10,6 @@ public struct Touch: Decodable {
     public let t: Double?  // the touch's id: its time at touch-down
     public let deleted: Bool?  // the user took the touch back: the decoder does not read it
     public let sw: Int?  // in a test case: the index of this swipe's reader candidates
-    public var fixed: Bool? = nil  // a word that the retype fix made (Fix.swift, kept); the decoder does not read it
     public var x: Double { pts[0][0] }
     public var y: Double { pts[0][1] }
     var isSwipe: Bool { type == "swipe" }

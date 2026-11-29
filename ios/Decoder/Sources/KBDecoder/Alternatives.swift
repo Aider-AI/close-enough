@@ -8,6 +8,39 @@ public struct Alternative {
 }
 
 extension TouchDecoder {
+    typealias Piece = (a: Int, b: Int, arc: Arc, form: String, c0: Int, c1: Int)
+
+    /// The path of a hypothesis, first piece first. c0 and c1 count Unicode scalars, as Python counts a str.
+    static func pieces(_ best: Hyp) -> [Piece] {
+        var out: [Piece] = [], h = best
+        while let b = h.back {
+            out.append((b.start, b.arc.end, b.arc, b.form, b.prev.text.unicodeScalars.count, h.text.unicodeScalars.count))
+            h = b.prev
+        }
+        return out.reversed()
+    }
+
+    typealias Word = (text: String, a: Int?, b: Int?, w: String?, ev: Double)
+
+    /// The words of a decode, split at white space, each with the touches of its word arcs.
+    static func words(_ best: Hyp) -> [Word] {
+        let ps = pieces(best).filter { $0.arc.kind == "word" && $0.c1 > $0.c0 }
+        let sc = Array(best.text.unicodeScalars)
+        var out: [Word] = [], i = 0
+        while i < sc.count {
+            if sc[i].properties.isWhitespace { i += 1; continue }
+            var j = i
+            while j < sc.count && !sc[j].properties.isWhitespace { j += 1 }
+            let mine = ps.filter { i <= $0.c1 - 1 && $0.c1 - 1 < j }
+            var u = String.UnicodeScalarView()
+            u.append(contentsOf: sc[i..<j])
+            out.append((String(u), mine.map(\.a).min(), mine.map(\.b).max(), mine.count == 1 ? mine[0].arc.texts[0] : nil,
+                        mine.reduce(0) { $0 + $1.arc.ev }))
+            i = j
+        }
+        return out
+    }
+
     /// The key of a decode in `exact`: each touch's time, kept text and first point, then the text before. A test
     /// case's touches can have no time, so the points tell its messages apart.
     static func exactKey(_ live: [Touch], _ before: String) -> String {
