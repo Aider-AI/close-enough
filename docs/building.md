@@ -56,7 +56,10 @@ scripts/ios.sh device --release
 The app lands under `ios/build/Build/Products/`. Install it on a phone with
 `xcrun devicectl device install app --device <UDID> ios/build/Build/Products/Debug-iphoneos/KeyboardLab.app`, and
 find the UDID with `xcrun devicectl list devices`. A free or personal signing profile expires after 7 days, so
-reinstall within a week.
+reinstall within a week. A paid team's development profile lasts a year. A free team keeps the bundle IDs it
+registers, so to move the Debug build to a paid team, give it a new `KB_BUNDLE_ID_PREFIX`. The new app installs
+beside the old one with an empty app group: copy the files you want to keep from the old group first
+(`xcrun devicectl device copy from --domain-type appGroupDataContainer`), and turn the new keyboard on in Settings.
 
 ## Uploading to TestFlight
 
