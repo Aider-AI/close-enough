@@ -70,8 +70,9 @@ uncommitted changes. A free team keeps the bundle IDs it registers, so a Release
 needs new IDs on the paid one. `KB_RELEASE_TEAM_ID` and `KB_RELEASE_BUNDLE_ID_PREFIX` in `.env` set them.
 
 The upload signs in as the Apple ID in Xcode's Accounts settings, and that sign-in can expire. An App Store Connect
-API key avoids it. Make a team key with the App Manager role (App Store Connect, Users and Access, Integrations),
-save its `.p8` file as `~/.appstoreconnect/private_keys/AuthKey_<key ID>.p8`, and put `ASC_KEY_ID` and
+API key avoids it. Make a team key with the Admin role (App Store Connect, Users and Access, Integrations): the
+export signs with Apple's cloud-managed distribution certificate, and a key with a lower role may not use it.
+Save its `.p8` file as `~/.appstoreconnect/private_keys/AuthKey_<key ID>.p8`, and put `ASC_KEY_ID` and
 `ASC_ISSUER_ID` in `.env`. Then `upload` uses the key, and the same key hands the build to testers:
 
 ```bash

@@ -8,7 +8,8 @@
 external beta group, and sends it to Beta App Review if it needs that. A new build of a version that passed review
 usually goes out to the testers at once.
 
-It needs an App Store Connect API key with the App Manager role, in .env:
+It needs an App Store Connect API key in .env. The App Manager role is enough here; scripts/ios.sh upload needs the
+Admin role, for Apple's cloud-managed distribution certificate.
 - ASC_KEY_ID: the key's id;
 - ASC_ISSUER_ID: the issuer id above the list of team keys (leave it out for an individual key);
 - ASC_KEY_PATH: the .p8 file (default ~/.appstoreconnect/private_keys/AuthKey_<ASC_KEY_ID>.p8).
