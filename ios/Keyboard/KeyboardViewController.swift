@@ -42,6 +42,17 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     // So: text to 16.5 pt, bar 24.75..28.75 pt, keys from 37 pt. A bar on the strip's bottom, 5 pt above the keys,
     // looks crowded against them.
     private var barMid: CGFloat { (stripMid + 7 + stripH + KeysView.insetY) / 2 }
+    // The strip's row of views (the globe, the flag, the text): as tall as the grey above the bar, on stripMid.
+    private let strip = UIStackView()
+    private var stripBottom: CGFloat { stripMid + (stripH - Self.barH) / 2 }
+    // The keys take a touch that lands above them, up to the strip (KeysView.reachUp): a tap aimed at the top row
+    // that lands a little high would otherwise hit nothing. While the keyboard slides in, iOS gives it no touches.
+    // Then, for about a quarter of a second, the point that iOS gives for a touch is up to 42 pt higher than the
+    // finger on the keys (measured in the Simulator), and a tap on the top row lands on the strip. So from
+    // viewWillAppear until `landingMs` after viewDidAppear, the strip takes no touches and the keys take every
+    // touch above them.
+    private static let landingMs = 500
+    private var landed: Task<Void, Never>?
     private static let idleMs = 350  // the pause with no finger down before the exact decode
     private static let dotMs = 1000.0  // two quick spaces after a word type ". " (kb/decoder.py, dot_ms)
 
@@ -103,6 +114,9 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     // (documentIdentifier) and the field's traits. A "field" record goes to the log when the keyboard appears, and
     // when the id changes while the keyboard is up (logField).
     private var shownNow = false  // between viewDidAppear and viewWillDisappear
+    private let madeAt = CACurrentMediaTime()  // when iOS made this controller, on the clock of the touches' times
+    private var appearedAt = 0.0  // viewDidAppear, on the same clock
+    private static var appears = 0  // the appearances in this process; the first is a cold start
     private var fieldDoc = ""  // the document id in the last "field" record
     private var msgDoc = ""  // the document id and the traits at the start of the message being typed
     private var msgTraits: [String: String] = [:]
@@ -214,7 +228,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         flagButton.setPreferredSymbolConfiguration(UIImage.SymbolConfiguration(pointSize: 15), forImageIn: .normal)
         items.insert(flagButton, at: 1)
         #endif
-        let strip = UIStackView(arrangedSubviews: items)
+        items.forEach(strip.addArrangedSubview)
         strip.axis = .horizontal
         strip.spacing = 8
         strip.alignment = .center
@@ -259,6 +273,20 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         h.priority = UILayoutPriority(999)
         h.isActive = true
         height = h
+        landing(false)
+    }
+
+    /// While the keyboard lands (see `landingMs`), every touch above the keys goes to the keys. Else only a touch
+    /// in the gap between the strip and the keys does, and the strip takes its own.
+    private func landing(_ on: Bool) {
+        strip.isUserInteractionEnabled = !on
+        keys.reachUp = on ? stripH : stripH - stripBottom
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        landed?.cancel()
+        landing(true)
     }
 
     override func viewWillLayoutSubviews() {
@@ -296,15 +324,23 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         drawBar(animated: false)  // the system takes away layer animations while the keyboard is hidden
         LocalDecoder.shared.preload()
         checkSelection()
+        landed = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(KeyboardViewController.landingMs))
+            guard let self, !Task.isCancelled else { return }
+            self.landing(false)
+        }
         #if KB_DEV
         shownNow = true
-        logField("appear")
+        appearedAt = CACurrentMediaTime()
+        Self.appears += 1
+        logField("appear", extra: launchInfo())
         client.sendOutbox()  // the log's batches that waited for the server (Outbox, ios/Shared/Client.swift)
         #endif
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        landed?.cancel()
         #if KB_DEV
         shownNow = false
         #endif
@@ -691,17 +727,43 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     /// Logs the field that the keyboard types into: "appear" when the keyboard appears, "switch" when the document
     /// id changes while it is up. A waiting "edit" record goes to the log first. In the Simulator, the id changes
     /// each time the keyboard appears, even in the same field. So a reader compares the text around the cursor too.
-    private func logField(_ why: String) {
+    private func logField(_ why: String, extra: [String: Any] = [:]) {
         logEdit()
         let p = textDocumentProxy
         fieldDoc = docID()
-        queue([
+        var rec: [String: Any] = [
             "kind": "field", "source": Self.simulator ? "ios-sim" : "ios", "session": session, "why": why,
             "doc": fieldDoc, "traits": traits(),
             "before": String((p.documentContextBeforeInput ?? "").suffix(Self.editSpan)),
             "after": String((p.documentContextAfterInput ?? "").prefix(Self.editSpan)),
             "ts": Date().timeIntervalSince1970,
-        ])
+        ]
+        rec.merge(extra) { _, new in new }
+        queue(rec)
+    }
+
+    /// How the keyboard came up, for the "field" record of an appearance. A cold start is the first appearance of
+    /// a process ("appears": 1); "proc_ms" is then the time from the start of the process, which iOS launches when
+    /// a field wants the keyboard. "vc_ms" is from the start of this controller (iOS makes one for each appearance)
+    /// to its appearance. "mem_mb" is the process's memory footprint, as iOS counts it when it ends idle processes.
+    private func launchInfo() -> [String: Any] {
+        var out: [String: Any] = ["appears": Self.appears, "vc_ms": Int((appearedAt - madeAt) * 1000)]
+        var kp = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
+        if sysctl(&mib, 4, &kp, &size, nil, 0) == 0 {
+            let t = kp.kp_proc.p_starttime
+            out["proc_ms"] = Int((Date().timeIntervalSince1970 - (Double(t.tv_sec) + Double(t.tv_usec) / 1e6)) * 1000)
+        }
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let kr = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        if kr == KERN_SUCCESS { out["mem_mb"] = Int(info.phys_footprint / 1_000_000) }
+        return out
     }
 
     /// Called when the text changes and at each touch. If the app moved the input to another field while the
@@ -812,6 +874,8 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
                 "end_before": String((textDocumentProxy.documentContextBeforeInput ?? "").suffix(Self.beforeMax)),
                 "end_after": String((textDocumentProxy.documentContextAfterInput ?? "").prefix(Self.afterMax)),
                 "doc": msgDoc, "traits": msgTraits, "end_doc": docID(),
+                // From the keyboard's appearance to the message's first touch, on the touches' clock.
+                "since_appear_ms": Int((events.first?.pts[0][2] ?? 0) - appearedAt * 1000),
             ]
             if let p = prevMsg {
                 rec["prev"] = p

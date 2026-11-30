@@ -69,6 +69,14 @@ final class KeysView: UIView {
         st.flicks && st.length > swipeMin && abs(Double(p.x) - a[0]) >= flickDx
     }
 
+    /// How far above its top edge the view takes touches, in points (KeyboardViewController.landing). A touch there
+    /// keeps the point where it landed, above the top row: the top row's keys are the nearest.
+    var reachUp: CGFloat = 0
+
+    override func point(inside p: CGPoint, with event: UIEvent?) -> Bool {
+        p.x >= bounds.minX && p.x < bounds.maxX && p.y >= bounds.minY - reachUp && p.y < bounds.maxY
+    }
+
     private var strokes: [ObjectIdentifier: Stroke] = [:]
     private var down: Set<Int> = []  // indexes into the current layer's keys
     private let trail = CAShapeLayer()
