@@ -116,6 +116,9 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     private var shownNow = false  // between viewDidAppear and viewWillDisappear
     private let madeAt = CACurrentMediaTime()  // when iOS made this controller, on the clock of the touches' times
     private var appearedAt = 0.0  // viewDidAppear, on the same clock
+    private var willAppearAt = 0.0  // viewWillAppear, on the same clock: the keyboard starts to slide in
+    private var shownTouches = 0  // the touches on the keys since viewDidAppear
+    private var firstTouchMs = 0.0  // the first of them, in ms on the same clock; 0 if none
     private static var appears = 0  // the appearances in this process; the first is a cold start
     private var fieldDoc = ""  // the document id in the last "field" record
     private var msgDoc = ""  // the document id and the traits at the start of the message being typed
@@ -287,6 +290,9 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         super.viewWillAppear(animated)
         landed?.cancel()
         landing(true)
+        #if KB_DEV
+        willAppearAt = CACurrentMediaTime()
+        #endif
     }
 
     override func viewWillLayoutSubviews() {
@@ -332,6 +338,8 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         #if KB_DEV
         shownNow = true
         appearedAt = CACurrentMediaTime()
+        shownTouches = 0
+        firstTouchMs = 0
         Self.appears += 1
         logField("appear", extra: launchInfo())
         client.sendOutbox()  // the log's batches that waited for the server (Outbox, ios/Shared/Client.swift)
@@ -348,6 +356,18 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         logEdit()
         endMessage("dismissed")
         pick = nil
+        #if KB_DEV
+        // How long the keyboard was up, and whether the keys got a touch. A keyboard that appears and goes again with
+        // no touch can be one that the user gave up on. The flush puts the record in the outbox now: iOS can end the
+        // process while the keyboard is hidden.
+        var gone: [String: Any] = [
+            "appears": Self.appears, "shown_ms": Int((CACurrentMediaTime() - appearedAt) * 1000),
+            "touches": shownTouches,
+        ]
+        if firstTouchMs > 0 { gone["first_touch_ms"] = Int(firstTouchMs - appearedAt * 1000) }
+        logField("disappear", extra: gone)
+        client.flush()
+        #endif
     }
 
     override func textDidChange(_ textInput: (any UITextInput)?) {
@@ -391,6 +411,8 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         if !events.isEmpty && !fieldMatches() { endMessage("moved") }
         #if KB_DEV
         checkField()
+        shownTouches += 1
+        if firstTouchMs == 0 { firstTouchMs = point[2] }
         #endif
         logEdit()  // the edits before this touch go to the log before its message
         if events.isEmpty { startMessage() }
@@ -746,14 +768,26 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     /// a process ("appears": 1); "proc_ms" is then the time from the start of the process, which iOS launches when
     /// a field wants the keyboard. "vc_ms" is from the start of this controller (iOS makes one for each appearance)
     /// to its appearance. "mem_mb" is the process's memory footprint, as iOS counts it when it ends idle processes.
+    /// "will_ms" is from viewWillAppear to viewDidAppear, the slide-in. Three points of the launch follow, each as the
+    /// time from the start of the process (Launch.h): "ctor_ms", dyld has loaded the binary; "loop_ms", the main
+    /// thread runs; "init_ms", iOS makes this controller. On a cold start they split the wait before the keyboard.
     private func launchInfo() -> [String: Any] {
-        var out: [String: Any] = ["appears": Self.appears, "vc_ms": Int((appearedAt - madeAt) * 1000)]
+        var out: [String: Any] = [
+            "appears": Self.appears, "vc_ms": Int((appearedAt - madeAt) * 1000),
+            "will_ms": Int((appearedAt - willAppearAt) * 1000),
+        ]
         var kp = kinfo_proc()
         var size = MemoryLayout<kinfo_proc>.stride
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
         if sysctl(&mib, 4, &kp, &size, nil, 0) == 0 {
             let t = kp.kp_proc.p_starttime
-            out["proc_ms"] = Int((Date().timeIntervalSince1970 - (Double(t.tv_sec) + Double(t.tv_usec) / 1e6)) * 1000)
+            let media = CACurrentMediaTime()
+            let age = (Date().timeIntervalSince1970 - (Double(t.tv_sec) + Double(t.tv_usec) / 1e6)) * 1000
+            out["proc_ms"] = Int(age)
+            // A point at `p` (CACurrentMediaTime's clock) came `media - p` before now, so `age` minus that after the start.
+            for (key, p) in [("ctor_ms", kb_launch_ctor()), ("loop_ms", kb_launch_loop()), ("init_ms", madeAt)] where p > 0 {
+                out[key] = Int(age - (media - p) * 1000)
+            }
         }
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)

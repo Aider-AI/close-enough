@@ -185,7 +185,7 @@ targets:
         INFOPLIST_FILE: Keyboard/Info.plist
         INFOPLIST_PREPROCESS: YES
         INFOPLIST_OTHER_PREPROCESSOR_FLAGS: -traditional
-        SWIFT_OBJC_BRIDGING_HEADER: Judge/llama_judge.h
+        SWIFT_OBJC_BRIDGING_HEADER: Keyboard/Bridging.h
         HEADER_SEARCH_PATHS: ["$(SRCROOT)/../vendor/llama.cpp/include", "$(SRCROOT)/../vendor/llama.cpp/ggml/include"]
         LIBRARY_SEARCH_PATHS: $(SRCROOT)/../vendor/build/$(PLATFORM_NAME)
         OTHER_LDFLAGS: ["-lllama", "-lc++"]
