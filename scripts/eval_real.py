@@ -83,14 +83,20 @@ def main():
 
     pre_tokens = []
     rows, t0, started = [], time.time(), time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
-    shown = t0
+    shown, skipped = t0, []
     for i, c in enumerate(cases):
         if a.prefix:
             k = prefix.before(stamps, c.get("ts"))
             dec.cfg["header"] = prefix.header(prefix.recent(texts[:k], a.prefix, ntok), base)
             pre_tokens.append(ntok(dec.cfg["header"]))
         if a.decoder == "new":
-            out = dec.decode(c["events"], c["context"], c["shorthand"], before=c.get("before", ""))
+            try:
+                out = dec.decode(c["events"], c["context"], c["shorthand"], before=c.get("before", ""))
+            except RuntimeError as e:  # a wide search (--set beam=...) can need more judge rows than the pool has
+                if "pool is full" not in str(e):
+                    raise
+                skipped.append(c)
+                continue
         else:
             out = dec.decode(c["events"], c["context"], c["shorthand"])
         # The score lets two runs of the same decoder be compared case by case: a wider search that finds a text
@@ -109,6 +115,9 @@ def main():
     if getattr(j, "live_max", None) is not None:  # the judge on llama.cpp (kb/judge_llama.py)
         text += (f"\njudge on llama.cpp, {j.weights} weights: at most {j.live_max} live rows of {j.rows - 1}, "
                  f"{j.cells_max} cache cells")
+    if skipped:
+        text += (f"\nskipped {len(skipped)} cases, left out of every number above: the judge pool was full "
+                 f"({', '.join(sorted(set(c['set'] for c in skipped)))})")
     if pre_tokens:
         text += f"\npersonal prefix: {a.prefix} tokens at most; header tokens, mean {sum(pre_tokens) / len(pre_tokens):.0f}"
     print(text)

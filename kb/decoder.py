@@ -977,7 +977,11 @@ class Decoder:
                     best, arcs, held = run(self._session(session))
                 except RuntimeError:  # one decode alone fills the pool: decode with no memory
                     self._empty_pool(context, before)
-                    best, arcs, held = run(None)
+                    try:
+                        best, arcs, held = run(None)
+                    except RuntimeError:  # too big even alone: leave an empty pool for the next decode
+                        self._empty_pool(context, before)
+                        raise
             passes = self.judge.passes - passes
             if session:
                 self._remember_shown(session, live, best)
