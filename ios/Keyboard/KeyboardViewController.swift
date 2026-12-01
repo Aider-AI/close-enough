@@ -55,6 +55,19 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     private var landed: Task<Void, Never>?
     private static let idleMs = 350  // the pause with no finger down before the exact decode
     private static let dotMs = 1000.0  // two quick spaces after a word type ". " (kb/decoder.py, dot_ms)
+    // Some apps run a write's deletes before the insert of a write that came a few ms earlier. Two writes 3 to 11 ms
+    // apart then leave text that no write meant: "cr" in place of "xy", then "cat" in place of "cr", give "thcrcat"
+    // for "the cat".
+    // An insert 130 ms before a write ran in order. So a write that deletes waits until `holdMs` after the last
+    // insert, and then writes the newest text. A write that only inserts goes at once.
+    private static let holdMs = 100.0
+    private var lastInsert = 0.0  // the last insert of a message's text, on CACurrentMediaTime
+    private var holdTask: Task<Void, Never>?  // the write that waits, if any
+    #if KB_DEV
+    private var heldWrites = 0  // this message's writes that waited, and the longest wait, for its log record
+    private var heldMaxMs = 0.0
+    private var lastWrite = 0.0  // the last write of a message's text, on CACurrentMediaTime
+    #endif
 
     // The shift key, as on iOS: a tap capitalizes the next word, a quick second tap locks capitals until the next
     // tap. A touch keeps the state it began with (TouchEvent.shift), and the decoder applies it.
@@ -354,6 +367,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         #endif
         down = []
         logEdit()
+        flushWrite()
         endMessage("dismissed")
         pick = nil
         #if KB_DEV
@@ -460,6 +474,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         Task { [weak self] in
             guard let self else { return }
             await self.awaitFinal(m)
+            await self.awaitWrite(m)
             if m == self.message {
                 self.closeForCursor()
             } else {  // the message ended another way (the keyboard went away): drop the moves
@@ -474,10 +489,10 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     private func closeForCursor() {
         guard !cursorReady else { return }
         if liveEvents.isEmpty {
-            apply("")
+            apply("", now: true)
             resetMessage()
         } else {
-            apply(target())
+            apply(target(), now: true)
             endMessage("cursor")
         }
         cursorReady = true
@@ -575,8 +590,10 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         Task { [weak self] in
             guard let self else { return }
             await self.awaitFinal(m)
+            await self.awaitWrite(m)
             if m == self.message { self.endMessage("return") }
             self.textDocumentProxy.insertText("\n")
+            self.lastInsert = CACurrentMediaTime()
         }
     }
 
@@ -598,7 +615,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         idle?.cancel()
         wantFinal = false
         if liveEvents.isEmpty {  // every touch of the message is deleted
-            apply("")
+            apply("", now: true)
             resetMessage()
             return
         }
@@ -658,9 +675,14 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
 
     private func isSpace(_ e: TouchEvent) -> Bool { e.type == "tap" && nearest(e) == " " }
 
-    /// Change the field from `shown` to `target`: delete back to the common start, then type the rest.
-    private func apply(_ target: String) {
-        guard target != shown else { return }
+    /// Change the field from `shown` to `target`: delete back to the common start, then type the rest. A write that
+    /// deletes within `holdMs` of the last insert waits, unless `now`. The wait then writes the newest `target()`.
+    private func apply(_ target: String, now: Bool = false) {
+        guard target != shown else {
+            holdTask?.cancel()
+            holdTask = nil
+            return
+        }
         if !fieldMatches() {
             endMessage("moved")
             return
@@ -668,9 +690,52 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         let a = Array(shown), b = Array(target)
         var common = 0
         while common < a.count && common < b.count && a[common] == b[common] { common += 1 }
+        let wait = Self.holdMs / 1000 - (CACurrentMediaTime() - lastInsert)
+        if common < a.count && wait > 0 && !now {
+            if holdTask == nil {
+                let m = message
+                #if KB_DEV
+                heldWrites += 1
+                heldMaxMs = max(heldMaxMs, wait * 1000)
+                #endif
+                holdTask = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(wait))
+                    guard let self, !Task.isCancelled else { return }
+                    self.holdTask = nil
+                    if m == self.message { self.apply(self.target()) }
+                }
+            }
+            return
+        }
+        holdTask?.cancel()
+        holdTask = nil
         for _ in common..<a.count { textDocumentProxy.deleteBackward() }
-        if common < b.count { textDocumentProxy.insertText(String(b[common...])) }
+        if common < b.count {
+            textDocumentProxy.insertText(String(b[common...]))
+            lastInsert = CACurrentMediaTime()
+        }
+        #if KB_DEV
+        lastWrite = CACurrentMediaTime()
+        #endif
         shown = target
+    }
+
+    /// Makes the write that waits now, if there is one: before the keyboard goes away.
+    private func flushWrite() {
+        guard holdTask != nil else { return }
+        holdTask?.cancel()
+        holdTask = nil
+        if !liveEvents.isEmpty { apply(target(), now: true) }
+    }
+
+    /// Waits for the write that waits, if there is one, at most `holdMs` and a margin. A send or a cursor move calls
+    /// it first: a write at once could race the last insert.
+    private func awaitWrite(_ m: Int) async {
+        let until = Date().addingTimeInterval(Self.holdMs / 1000 + 0.1)
+        while holdTask != nil && m == message && Date() < until {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        if m == message { flushWrite() }
     }
 
     /// Whether the text before the cursor still ends with what this message put there. The proxy can give only
@@ -910,6 +975,11 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
                 "doc": msgDoc, "traits": msgTraits, "end_doc": docID(),
                 // From the keyboard's appearance to the message's first touch, on the touches' clock.
                 "since_appear_ms": Int((events.first?.pts[0][2] ?? 0) - appearedAt * 1000),
+                // The writes that waited for an insert (holdMs), the longest wait, whether one still waited, and
+                // the time since the last write. A "moved" end soon after a write, with the field not as `final`
+                // says, is text that the app changed.
+                "writes_held": heldWrites, "write_wait_max_ms": Int(heldMaxMs), "write_pending": holdTask != nil,
+                "since_write_ms": lastWrite > 0 ? Int((CACurrentMediaTime() - lastWrite) * 1000) : -1,
             ]
             if let p = prevMsg {
                 rec["prev"] = p
@@ -1235,6 +1305,12 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     private func resetMessage() {
         events = []
         shown = ""
+        holdTask?.cancel()  // a write that waits is for this message only
+        holdTask = nil
+        #if KB_DEV
+        heldWrites = 0
+        heldMaxMs = 0
+        #endif
         beforeEnd = nil
         before = ""
         decodes = []
@@ -1261,6 +1337,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         Task { [weak self] in
             guard let self else { return }
             await self.awaitFinal(m)
+            await self.awaitWrite(m)
             guard m == self.message else {  // the message ended another way (the keyboard went away)
                 self.cursorReady = true
                 return
