@@ -425,6 +425,11 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         if firstFrame > 0 { gone["first_frame_ms"] = Int((firstFrame - appearedAt) * 1000) }
         gone["frames"] = frames
         gone["frame_gap_max_ms"] = Int(frameGapMax * 1000)
+        // The heights now. At the first draw the keys can be as tall as the screen, before the height constraint
+        // (viewWillLayoutSubviews) takes effect. A keyboard that stays that tall may be one that shows blank.
+        gone["keys_h_end"] = Int(keys.bounds.height)
+        gone["view_h"] = Int(view.bounds.height)
+        gone["height_c"] = Int(height?.constant ?? -1)
         frameLink?.invalidate()
         frameLink = nil
         logField("disappear", extra: gone)
