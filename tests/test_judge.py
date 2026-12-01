@@ -1,7 +1,8 @@
 """The judge's cached, batched steps must give the same scores as a plain pass over the whole text.
 
   uv run python tests/test_judge.py [data/models/NAME] [f32|f16]
-A folder with a llama.json is the judge on llama.cpp (kb/judge_llama.py); f32 or f16 does not apply to it.
+The judge is the phone's model in f32 (kb/judge.py, PHONE_JUDGE_F32) unless a folder is given. A folder with a
+llama.json is the judge on llama.cpp (kb/judge_llama.py); f32 or f16 does not apply to it.
 
 The tolerance. f32 weights must give the plain pass's scores to rounding (0.02). Weights in 16 or 8 bits also
 round the input of each matmul, and a last-bit change from the makeup of a batch can move one of those roundings.
@@ -17,9 +18,9 @@ import torch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from kb.judge import ROOT_ROW, Judge, make_judge  # noqa: E402
+from kb.judge import PHONE_JUDGE_F32, ROOT_ROW, Judge, make_judge  # noqa: E402
 
-path = ROOT / (sys.argv[1] if len(sys.argv) > 1 else "data/models/qwen3-0.6b-base")
+path = ROOT / sys.argv[1] if len(sys.argv) > 1 else PHONE_JUDGE_F32
 dtype = {"f32": torch.float32, "f16": torch.float16}[sys.argv[2] if len(sys.argv) > 2 else "f32"]
 if not path.exists():
     print(f"skip: no judge in {path} (scripts/fetch_judge.py downloads one)")

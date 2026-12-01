@@ -95,21 +95,30 @@ final class Hyp {
     var row: Int, par: Int, rest: [Int32]
     var back: (prev: Hyp, start: Int, arc: Arc, form: String)?
     var node: Int, over: Bool
+    /// The run: the text since the last space before a word, which the judge reads as a whole (TouchDecoder.extend).
+    /// `base` is the judge row of the text before the run, and `baseLm` its score.
+    var run: Run
 
     init(_ text: String, _ space: Bool, _ last: String, _ ev: Double, _ lm: Double, _ score: Double, row: Int = -1,
-         par: Int = 0, rest: [Int32] = [], back: (Hyp, Int, Arc, String)? = nil, node: Int = 0, over: Bool = false) {
+         par: Int = 0, rest: [Int32] = [], back: (Hyp, Int, Arc, String)? = nil, node: Int = 0, over: Bool = false,
+         run: Run = Run()) {
         self.text = text; self.space = space; self.last = last; self.ev = ev; self.lm = lm; self.score = score
         self.row = row; self.par = par; self.rest = rest; self.back = back; self.node = node; self.over = over
+        self.run = run
     }
 }
 
-/// A (hypothesis, arc, form) in the race for a position.
+/// The text since the last space before a word, and the judge row and score of the text before it.
+struct Run { var text = "", base = 0, baseLm = 0.0 }
+
+/// A (hypothesis, arc, form) in the race for a position. Its tokens follow judge row `row`, whose score is `lm`.
 final class Cand {
-    let h: Hyp, a: Arc, form: String, toks: [Int32], sep: String, ev: Double, due: Bool, node: Int
+    let h: Hyp, a: Arc, form: String, toks: [Int32], sep: String, ev: Double, due: Bool, node: Int, run: Run
     var lm: Double, row: Int, fed = 0, scored = 1, own = false, rough = false
-    init(_ h: Hyp, _ a: Arc, _ form: String, _ toks: [Int32], _ sep: String, _ ev: Double, _ due: Bool, _ node: Int) {
+    init(_ h: Hyp, _ a: Arc, _ form: String, _ toks: [Int32], _ sep: String, _ ev: Double, _ due: Bool, _ node: Int,
+         row: Int, lm: Double, run: Run) {
         self.h = h; self.a = a; self.form = form; self.toks = toks; self.sep = sep; self.ev = ev; self.due = due
-        self.node = node; lm = h.lm; row = h.row
+        self.node = node; self.lm = lm; self.row = row; self.run = run
     }
     func bound(_ lam: Double) -> Double { ev + lam * lm }
 }
@@ -174,6 +183,22 @@ public final class TouchDecoder {
         return (h.space || (h.text.isEmpty && !freshLine) ? " " : "", 0, false)
     }
 
+    /// The judge's tokens for `piece` after hypothesis `h` (kb/decoder.py, _extend): the tokens, the row they
+    /// follow, that row's score, and the new text's run. The judge reads a text in its tokenizer's own tokens. A space
+    /// before a word starts tokens that no later text joins, so such a piece starts a new run. Any other piece is
+    /// glued to the run, and the run is tokenized as a whole. Where the tokenizer merges across the join, the whole
+    /// run is fed again from the row before it.
+    func extend(_ h: Hyp, _ piece: String) -> (toks: [Int32], row: Int, lm: Double, run: Run) {
+        let J = judge
+        if piece.first == " ", !(piece.dropFirst().first?.isWhitespace ?? false) {
+            return (J.tokens(piece), h.row, h.lm, Run(text: piece, base: h.row, baseLm: h.lm))
+        }
+        let run = Run(text: h.run.text + piece, base: h.run.base, baseLm: h.run.baseLm)
+        let whole = J.tokens(run.text), had = J.tokens(h.run.text)
+        if whole.starts(with: had) { return (Array(whole[had.count...]), h.row, h.lm, run) }
+        return (whole, run.base, run.baseLm, run)
+    }
+
     /// The beam search over the lattice (kb/decoder.py, search). nil: the held text fell out of the beam.
     func search(_ arcs: [[Arc]], _ sess: SearchMemory?, final: Bool, held: (Int, String, Bool)? = nil) throws -> Hyp? {
         let J = judge, n = arcs.count, B = beam
@@ -181,9 +206,10 @@ public final class TouchDecoder {
         let mem = sess ?? SearchMemory(id: "", epoch: 0)
         var touched = Set<Int>()
 
-        func hold(_ h: Hyp) -> Hyp {
-            let r = h.row >= 0 ? h.row : h.par
-            if r != 0 { mem.refs[r, default: 0] += 1 }
+        func ref(_ r: Int) { if r != 0 { mem.refs[r, default: 0] += 1 } }
+        func hold(_ h: Hyp) -> Hyp {  // a hypothesis holds its row (or the row it grows from) and its run's base
+            ref(h.row >= 0 ? h.row : h.par)
+            ref(h.run.base)
             return h
         }
         func unref(_ r: Int) {
@@ -191,7 +217,10 @@ public final class TouchDecoder {
             mem.refs[r]! -= 1
             if mem.refs[r] == 0 { mem.refs[r] = nil; J.release([r]) }
         }
-        func drop(_ h: Hyp) { unref(h.row >= 0 ? h.row : h.par) }
+        func drop(_ h: Hyp) {
+            unref(h.row >= 0 ? h.row : h.par)
+            unref(h.run.base)
+        }
         func remember(_ h: Hyp) {
             if sess != nil && h.row > 0 && mem.rows[h.node] == nil {
                 mem.rows[h.node] = h.row
@@ -245,9 +274,9 @@ public final class TouchDecoder {
                 if !todo.isEmpty {
                     let made = try J.feed(parents: todo.map(\.par), seqs: todo.map(\.rest)).rows
                     for (h, r) in zip(todo, made) {
-                        drop(h)
+                        unref(h.par)
                         h.row = r
-                        _ = hold(h)
+                        ref(r)
                     }
                 }
             }
@@ -261,7 +290,7 @@ public final class TouchDecoder {
                 for a in arcs[i] {
                     if a.kind == "space" {
                         add(a.end, Hyp(h.text, true, h.last, h.ev + a.ev, h.lm, h.ev + a.ev + lam * h.lm, row: h.row, par: h.par,
-                                       rest: h.rest, back: h.back, node: h.node, over: h.over))
+                                       rest: h.rest, back: h.back, node: h.node, over: h.over, run: h.run))
                         continue
                     }
                     let (sep, pen, due) = join(h, a)
@@ -274,18 +303,20 @@ public final class TouchDecoder {
                     }
                     for (f, form) in texts.enumerated() {
                         let ev = h.ev + a.ev + a.prior + pen - (costs.isEmpty ? 0 : caseWeight * costs[f])
-                        let toks = J.tokens(sep + form)
-                        if toks.isEmpty { continue }
-                        if h.over || toks.count > J.room(h.row) {  // past the judge's reach: a flat guess per token
-                            let lm = h.lm + roughToken * Double(toks.count)
-                            add(a.end, Hyp(h.text + sep + form, due, a.kind, ev, lm, ev + lam * lm, row: h.row, par: h.par,
-                                           rest: h.rest, back: (h, i, a, form), node: h.node, over: true))
+                        let piece = sep + form
+                        if J.tokens(piece).isEmpty { continue }
+                        let ext = h.over ? nil : extend(h, piece)
+                        guard let ext, ext.toks.count <= J.room(ext.row) else {  // past the judge's reach: a flat guess per token
+                            let lm = h.lm + roughToken * Double(J.tokens(piece).count)
+                            add(a.end, Hyp(h.text + piece, due, a.kind, ev, lm, ev + lam * lm, row: h.row, par: h.par,
+                                           rest: h.rest, back: (h, i, a, form), node: h.node, over: true, run: h.run))
                             continue
                         }
-                        let key = MemoKey(node: h.node, text: sep + form)
+                        let toks = ext.toks
+                        let key = MemoKey(node: h.node, text: piece)
                         let node: Int
                         if let got = mem.intern[key] { node = got } else { node = mem.intern.count + 1; mem.intern[key] = node }
-                        let x = Cand(h, a, form, toks, sep, ev, due, node)
+                        let x = Cand(h, a, form, toks, sep, ev, due, node, row: ext.row, lm: ext.lm, run: ext.run)
                         if let known = mem.lp[key] {  // scored in an earlier decode of this session
                             x.lm = h.lm + known
                             x.scored = toks.count
@@ -300,7 +331,7 @@ public final class TouchDecoder {
                 }
             }
             if !fresh.isEmpty {
-                let lp = J.nextLogp(rows: fresh.map(\.h.row), toks: fresh.map { $0.toks[0] })
+                let lp = J.nextLogp(rows: fresh.map(\.row), toks: fresh.map { $0.toks[0] })
                 for (x, v) in zip(fresh, lp) {
                     x.lm += Double(v)
                     if x.rough {
@@ -347,7 +378,8 @@ public final class TouchDecoder {
                     if k < B && done {
                         let made = x.fed == x.toks.count
                         let nh = Hyp(x.h.text + x.sep + x.form, x.due, x.a.kind, x.ev, x.lm, x.ev + lam * x.lm, row: made ? x.row : -1,
-                                     par: x.row, rest: Array(x.toks[x.fed...]), back: (x.h, i, x.a, x.form), node: x.node)
+                                     par: x.row, rest: Array(x.toks[x.fed...]), back: (x.h, i, x.a, x.form), node: x.node,
+                                     run: x.run)
                         if x.own { mem.refs[x.row] = mem.refs[x.row] ?? 0 }  // the candidate's own row becomes the hypothesis's
                         add(end, nh)
                     } else if x.own {

@@ -13,7 +13,9 @@ It decodes synthetic touches at the key centres, then the user's sends that have
 rule off (dot_ms 0) and on: with the rule on, the sends' word errors (yardstick.norm) must not be more in all.
 One send may get worse where two readings are near a tie, if others get better.
 
-  uv run python tests/test_keys.py
+  uv run python tests/test_keys.py [data/models/NAME]
+
+The judge is the one that the phone runs (kb/judge.py, PHONE_JUDGE) unless a judge folder is given.
 """
 import sys
 from pathlib import Path
@@ -24,6 +26,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from kb import yardstick  # noqa: E402
 from kb.decoder import Decoder, capitalize  # noqa: E402
+from kb.judge import PHONE_JUDGE  # noqa: E402
 from kb.layout import get_layer  # noqa: E402
 
 ABC = get_layer("abc")
@@ -99,7 +102,8 @@ def quick_spaces(live: list[dict], ms: float) -> bool:
     return False
 
 
-dec = Decoder()
+dec = Decoder(judge=ROOT / sys.argv[1] if len(sys.argv) > 1 else PHONE_JUDGE)
+print(f"judge: {dec.judge.name}")
 cases = [
     ("two quick spaces", Hand().tap("hi").tap("  ").tap("there"), "Hi. There"),
     ("two quick spaces at the end", Hand().tap("hi").tap("  "), "Hi."),
@@ -207,6 +211,12 @@ lone_cases = [
     ("a+b=c", Hand().tap("a").tap("+", layer="sym").tap("b").tap("=", layer="sym").tap("c")),
     ("a/b/c", Hand().tap("a").tap("/", layer="123").tap("b").tap("/", layer="123").tap("c")),
     ("if x=y then", Hand().tap("if ").tap("x").tap("=", layer="sym").tap("y").tap(" then")),
+    # Text glued to a symbol, which the judge must read in its tokenizer's own tokens (kb/decoder.py, _extend). Fed
+    # as its pieces' tokens (" don", "'", "t"), "don't" scored 10 nats low.
+    ("i don't know", Hand().tap("i don").tap("'", layer="123").tap("t know")),
+    ("go up-left now", Hand().tap("go up").tap("-", layer="123").tap("left now")),
+    ("see the word(s) here", Hand().tap("see the word").tap("(", layer="123").tap("s").tap(")", layer="123")
+     .tap(" here")),
 ]
 # capitalize() alone, for forms that are hard to tap here (the apostrophe is in the 123 layer).
 text_cases = [

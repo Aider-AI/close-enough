@@ -135,6 +135,11 @@ class Hyp:
     back: tuple = ()  # (previous Hyp, start position, arc, text form): the path
     node: int = 0  # the id of this text in the session's memory (0: the empty message)
     over: bool = False  # the text is too long for the judge's rows: from here on it is only scored roughly
+    # The run: the text since the last space before a word. Text glued to it can change its tokens, so the judge
+    # reads it as a whole (Decoder._extend). `base` is the judge row of the text before the run, `base_lm` its score.
+    run: str = ""
+    base: int = ROOT_ROW
+    base_lm: float = 0.0
 
 
 def _length(pts) -> float:
@@ -201,8 +206,7 @@ class Touches:
 
     def lone(self, j: int) -> bool:
         """Tap j is a letter tap alone among symbols: no letter tap next to it, and a symbol tap. A clear space tap
-        next to it is no letter: in "if x=y then", the "x" read as a space and vanished. The judge scores "x", "="
-        and "y" as separate tokens, far below the tokenizer's own " x", "=y", so it did not save the "x"."""
+        next to it is no letter: in "if x=y then", the "x" read as a space and vanished."""
         t, n = self.is_tap, self.n
 
         def letter(k: int) -> bool:
@@ -611,13 +615,34 @@ class Decoder:
             return ("", 0.0, False)
         return (" " if (h.space or (not h.text and not self.fresh_line)) else "", 0.0, False)  # a digit or symbol
 
+    def _extend(self, h: Hyp, piece: str) -> tuple[list[int], int, float, tuple[str, int, float]]:
+        """The judge's tokens for `piece` after hypothesis `h`: (the tokens, the row they follow, that row's score,
+        the new text's (run, base, base_lm)).
+
+        The judge must read a text in its tokenizer's own tokens. Tokens that the tokenizer never writes for a text
+        score low: SmolLM2 writes " don't" as " don", "'t", and fed " don", "'", "t" it scored "I don't know" 10 nats
+        lower. In a byte-level BPE tokenizer, a space before a word starts a new piece of text that no later text
+        joins (tests/test_tokens.py checks this for the judge). So a piece that starts that way starts a new run. Any other
+        piece is glued to the run, and the run is tokenized as a whole. Most often the run's tokens stay and the
+        piece's tokens follow them ("word" then "."). Where the tokenizer merges across the join, the whole run is
+        fed again from the row before it."""
+        J = self.judge
+        if piece[:1] == " " and not piece[1:2].isspace():
+            return J.tokens(piece), h.row, h.lm, (piece, h.row, h.lm)
+        run = h.run + piece
+        whole, had = J.tokens(run), J.tokens(h.run)
+        if whole[: len(had)] == had:
+            return whole[len(had):], h.row, h.lm, (run, h.base, h.base_lm)
+        return whole, h.base, h.base_lm, (run, h.base, h.base_lm)
+
     def search(self, arcs: list[list[Arc]], sess: dict | None = None, final: bool = True,
                held: tuple[int, str, bool] | None = None) -> Hyp | None:
         """Beam search over the lattice. At each position, each (hypothesis, arc, form) is a candidate. Its first
         token's score is free (the hypothesis's row has it); each later token costs a judge step. A candidate
         gets more steps only while it can still reach the best BEAM of its target position. The leaders get their
         own judge row in the same batched steps. A hypothesis that makes a beam with no row yet gets one when the
-        search reaches its position, so a row is made only for a hypothesis that survives.
+        search reaches its position, so a row is made only for a hypothesis that survives. The judge reads each text
+        in its tokenizer's own tokens (`_extend`). A hypothesis holds the row before its run too, for text glued on.
 
         With a session (`sess`), the work is remembered between decodes of a growing message: the judge's score of
         each piece of text after each hypothesis, and the judge rows of the hypotheses that made a beam. A decode
@@ -635,10 +660,13 @@ class Decoder:
         intern, lp_memo, row_memo = (sess["intern"], sess["lp"], sess["rows"]) if sess else ({}, {}, {})
         touched: set[int] = set()
 
-        def hold(h: Hyp) -> Hyp:
-            r = h.row if h.row >= 0 else h.par
+        def ref(r: int) -> None:
             if r != ROOT_ROW:
                 refs[r] = refs.get(r, 0) + 1
+
+        def hold(h: Hyp) -> Hyp:
+            ref(h.row if h.row >= 0 else h.par)
+            ref(h.base)
             return h
 
         def unref(r: int) -> None:
@@ -650,6 +678,7 @@ class Decoder:
 
         def drop(h: Hyp) -> None:
             unref(h.row if h.row >= 0 else h.par)
+            unref(h.base)
 
         def remember(h: Hyp) -> None:
             """The session keeps the judge row of a hypothesis that made a beam."""
@@ -699,21 +728,23 @@ class Decoder:
                 todo = [h for h in beam if h.row < 0 and not h.over]
                 if todo:  # rows for the beam's hypotheses that have none yet (one batched pass)
                     for h, r in zip(todo, J.feed([h.par for h in todo], [list(h.rest) for h in todo])[0]):
-                        drop(h)
+                        unref(h.par)
                         h.row = r
-                        hold(h)
+                        ref(r)
             for h in beam:
                 touched.add(h.node)
                 remember(h)
             # Candidates: [0 hyp, 1 arc, 2 form, 3 tokens, 4 separator, 5 evidence, 6 space due, 7 lm, 8 row,
-            #              9 tokens fed, 10 tokens scored, 11 the row is the candidate's own, 12 node id, 13 rough]
+            #              9 tokens fed, 10 tokens scored, 11 the row is the candidate's own, 12 node id, 13 rough,
+            #              14 (run, base, base_lm)]. The tokens follow row 8, whose score starts lm 7.
             by_end: dict[int, list] = {}
             fresh = []
             for h in beam:
                 for a in arcs[i]:
                     if a.kind == "space":
                         add(a.end, Hyp(h.text, True, h.last, h.ev + a.ev, h.lm, h.ev + a.ev + lam * h.lm,
-                                       row=h.row, par=h.par, rest=h.rest, back=h.back, node=h.node, over=h.over))
+                                       row=h.row, par=h.par, rest=h.rest, back=h.back, node=h.node, over=h.over,
+                                       run=h.run, base=h.base, base_lm=h.base_lm))
                         continue
                     sep, pen, due = self._join(h, a)
                     texts, costs = a.texts, a.costs
@@ -723,20 +754,23 @@ class Decoder:
                             texts, costs = sentence_forms(texts, costs)
                     for f, form in enumerate(texts):
                         ev = h.ev + a.ev + a.prior + pen - (c["case_weight"] * costs[f] if costs else 0.0)
-                        toks = J.tokens(sep + form)
-                        if not toks:
+                        piece = sep + form
+                        if not J.tokens(piece):
                             continue
-                        if h.over or len(toks) > J.room(h.row):  # past the judge's reach: a flat guess per token
-                            lm = h.lm + c["rough_token"] * len(toks)
-                            add(a.end, Hyp(h.text + sep + form, due, a.kind, ev, lm,
+                        if not h.over:
+                            toks, row, lm, run = self._extend(h, piece)
+                        if h.over or len(toks) > J.room(row):  # past the judge's reach: a flat guess per token
+                            lm = h.lm + c["rough_token"] * len(J.tokens(piece))
+                            add(a.end, Hyp(h.text + piece, due, a.kind, ev, lm,
                                            ev + lam * lm, row=h.row, par=h.par, rest=h.rest,
-                                           back=(h, i, a, form), node=h.node, over=True))
+                                           back=(h, i, a, form), node=h.node, over=True,
+                                           run=h.run, base=h.base, base_lm=h.base_lm))
                             continue
-                        key = (h.node, sep + form)
+                        key = (h.node, piece)
                         node = intern.get(key)
                         if node is None:
                             node = intern[key] = len(intern) + 1
-                        x = [h, a, form, toks, sep, ev, due, h.lm, h.row, 0, 1, False, node, False]
+                        x = [h, a, form, toks, sep, ev, due, lm, row, 0, 1, False, node, False, run]
                         known = lp_memo.get(key)
                         if known is None:
                             fresh.append(x)
@@ -749,7 +783,7 @@ class Decoder:
                                 x[8], x[9] = row, len(toks)
                         by_end.setdefault(a.end, []).append(x)
             if fresh:
-                lp = J.next_logp([x[0].row for x in fresh], [x[3][0] for x in fresh])
+                lp = J.next_logp([x[8] for x in fresh], [x[3][0] for x in fresh])
                 for x, v in zip(fresh, lp):
                     x[7] += float(v)
                     if x[13]:
@@ -785,13 +819,14 @@ class Decoder:
             for end, xs in by_end.items():
                 xs.sort(key=lambda x: (x[10] < len(x[3]), -(x[5] + lam * x[7])))  # fully scored ones first
                 for k, x in enumerate(xs):
-                    h, a, form, toks, sep, ev, due, lm, row, fed, scored, own, node, rough = x
+                    h, a, form, toks, sep, ev, due, lm, row, fed, scored, own, node, rough, (run, base, base_lm) = x
                     if scored == len(toks) and sess is not None and not rough:
                         lp_memo[(h.node, sep + form)] = lm - h.lm
                     if k < B and scored == len(toks):
                         made = fed == len(toks)
                         nh = Hyp(h.text + sep + form, due, a.kind, ev, lm, ev + lam * lm, row=row if made else -1,
-                                 par=row, rest=tuple(toks[fed:]), back=(h, i, a, form), node=node)
+                                 par=row, rest=tuple(toks[fed:]), back=(h, i, a, form), node=node,
+                                 run=run, base=base, base_lm=base_lm)
                         if own:  # the candidate's own row becomes the hypothesis's
                             refs[row] = refs.get(row, 0)
                         add(end, nh)

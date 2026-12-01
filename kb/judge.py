@@ -17,6 +17,10 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PATH = ROOT / "models" / "judge"
+# The judge that the phone runs: SmolLM2 135M in 8 bits, on llama.cpp. The tests use it. A test whose check must be
+# exact uses the same model in f32: 8-bit scores move with the makeup of a batch (tests/test_judge.py).
+PHONE_JUDGE = ROOT / "data" / "models" / "smollm2-135m-q8"
+PHONE_JUDGE_F32 = ROOT / "data" / "models" / "smollm2-135m-f32"
 ROOT_ROW = 0  # the row of the empty message: the prompt alone
 
 

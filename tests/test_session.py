@@ -2,9 +2,9 @@
 same text at every step as decoding each prefix from scratch. It prints how many judge passes the memory saves,
 and the cost of live typing: a rough decode after each touch, then an exact one at the end.
 
-A session's cached rows and a fresh pass differ by about 0.01 nats in fp16 on the GPU. So two texts within NEAR_TIE
-nats of each other can swap places (in one run, one prefix scored -34.544 with the session and its rival -34.552
-from scratch). Such a difference is printed and allowed; a larger one fails.
+The judge is the phone's model in f32 (kb/judge.py, PHONE_JUDGE_F32): its cached rows give a fresh pass's scores to
+rounding. So two texts within NEAR_TIE nats of each other can still swap places. Such a difference is printed and
+allowed; a larger one fails.
 
   uv run python tests/test_session.py [N sends]
 """
@@ -15,9 +15,11 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from kb import yardstick  # noqa: E402
 from kb.decoder import Decoder  # noqa: E402
+from kb.judge import PHONE_JUDGE_F32  # noqa: E402
 
 NEAR_TIE = 0.05  # nats
-dec = Decoder(fit_rounds=0)  # no tap-model fitting: a session keeps its fit, which would differ from a fresh one
+# No tap-model fitting: a session keeps its fit, which would differ from a fresh one.
+dec = Decoder(judge=PHONE_JUDGE_F32, fit_rounds=0)
 J = dec.judge
 cases = yardstick.sends()
 if not cases:
