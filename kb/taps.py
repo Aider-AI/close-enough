@@ -30,6 +30,11 @@ LOG_STAY = math.log(0.1)  # SpellMatcher: a second tap on one skeleton letter ("
 NEG = np.float32(-1e9)
 
 
+def is_digit(key: str) -> bool:
+    """A key of the digits 0 to 9."""
+    return len(key) == 1 and "0" <= key <= "9"
+
+
 class TapModel:
     """Which key a tap meant. Most taps land near their key (a Gaussian, spread in key pitches). A few miss by a
     key or more, so a small share (`wild`) comes from a much wider Gaussian: a wild tap is unlikely, not impossible.
@@ -61,14 +66,23 @@ class TapModel:
         return np.log(p / p.sum() + 1e-30)
 
     def keys(self, layer, x: float, y: float, floor: float = math.log(0.03), top: int = 3) -> list[tuple[str, float]]:
-        """The likeliest keys of another layer (digits, punctuation) for a tap: [(key, log-probability)]."""
+        """The likeliest keys of another layer (digits, punctuation) for a tap: [(key, log-probability)].
+
+        A digit is exactly the key that the tap lands on (`Layer.nearest`, as the keyboard shows it). So a tap on a
+        digit key has no other key, and a tap on another key has no digit. The judge must not change a number: without
+        this rule, it moved a tap inside one digit's key to the next digit when that made a likelier number.
+        TapModel.keys in ios/Decoder does the same."""
+        hit = layer.nearest(x, y)
+        if is_digit(hit):
+            return [(hit, 0.0)]
         lp = self.logp(x, y, layer)
         best: dict[str, float] = {}
         for i in np.argsort(-lp)[: 2 * top]:
             key = layer.labels[int(i)]
             best[key] = float(np.logaddexp(best[key], lp[i])) if key in best else float(lp[i])
         ranked = sorted(best.items(), key=lambda kv: -kv[1])[:top]
-        return [(k, v) for n, (k, v) in enumerate(ranked) if n == 0 or v >= floor]
+        out = [(k, v) for n, (k, v) in enumerate(ranked) if (n == 0 or v >= floor) and not is_digit(k)]
+        return out or [(hit, 0.0)]
 
     def read(self, x: float, y: float) -> dict:
         """One tap: `L` (27,) log-probability of each letter (index 0 unused), and of space, comma and period."""

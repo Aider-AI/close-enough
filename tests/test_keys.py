@@ -176,6 +176,16 @@ cases = [
     ("two quick spaces at the space bar's end", Hand().tap("typing something ", dx=-0.3).tap("1234", layer="123")
      .tap(" ", layer="123").at("abc", " ", dx=7.26 - ABC.center[" "][0], dy=3.75 - ABC.center[" "][1]),
      "Typing something 1234."),
+    # A digit is the key it lands on, however much likelier another number reads. Before this rule, the judge moved
+    # a tap inside a digit's key to the next digit when that made a likelier number.
+    ("a digit near its neighbour", Hand().tap("4", layer="123").tap(" ", layer="123").tap("or ")
+     .at("123", "6", dx=-0.34).tap(" ", layer="123").tap("is fine"), "4 or 6 is fine"),
+    ("a time", Hand().tap("meet me at ").at("123", "7", dx=0.4).tap(":45", layer="123"), "Meet me at 7:45"),
+    ("a price", Hand().tap("the fee is ").tap("4.9", layer="123").at("123", "8", dx=0.4), "The fee is 4.98"),
+    ("a percentage near its neighbour", Hand().tap("nearly ").tap("2", layer="123").at("123", "4", dx=0.4)
+     .tap("%", layer="sym").tap(" done"), "Nearly 24% done"),
+    # A tap on a symbol key is never a digit: a "-" tapped high, under the "1".
+    ("a high minus", Hand().tap("5", layer="123").at("123", "-", dy=-0.45).tap("6", layer="123"), "5-6"),
     # A "!" tapped low on its key, near the space bar, is still a "!".
     ("a low !", Hand().tap("so do that").at("123", "!", dy=0.25), "So do that!"),
     # A missing space (`split_min`): two tapped words with no space touch between them.
