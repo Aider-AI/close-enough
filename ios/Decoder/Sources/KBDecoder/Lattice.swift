@@ -142,8 +142,10 @@ struct Touches {
         for i in 0..<n where dot[i] { taken.insert(i); taken.insert(i + 1) }
     }
 
+    /// A letter tap alone among symbols; a clear space tap next to it is no letter (Touches.lone in kb/decoder.py).
     func lone(_ j: Int) -> Bool {
-        isTap[j] && !(j > 0 && isTap[j - 1]) && !(j < n - 1 && isTap[j + 1])
+        func letter(_ k: Int) -> Bool { k >= 0 && k < n && isTap[k] && !clearSpace(k) }
+        return isTap[j] && !letter(j - 1) && !letter(j + 1)
             && ((j > 0 && sym[j - 1]) || (j < n - 1 && sym[j + 1]))
     }
 

@@ -200,9 +200,15 @@ class Touches:
         self.taken = {i + d for i in range(self.n) if self.dot[i] for d in (0, 1)}
 
     def lone(self, j: int) -> bool:
-        """Tap j is a letter tap alone among symbols: no letter-layer tap next to it, and a symbol tap."""
+        """Tap j is a letter tap alone among symbols: no letter tap next to it, and a symbol tap. A clear space tap
+        next to it is no letter: in "if x=y then", the "x" read as a space and vanished. The judge scores "x", "="
+        and "y" as separate tokens, far below the tokenizer's own " x", "=y", so it did not save the "x"."""
         t, n = self.is_tap, self.n
-        return (t[j] and not (j > 0 and t[j - 1]) and not (j < n - 1 and t[j + 1])
+
+        def letter(k: int) -> bool:
+            return 0 <= k < n and t[k] and not self.clear_space(k)
+
+        return (t[j] and not letter(j - 1) and not letter(j + 1)
                 and ((j > 0 and self.sym[j - 1]) or (j < n - 1 and self.sym[j + 1])))
 
     def gap_min(self, j: int) -> float:
