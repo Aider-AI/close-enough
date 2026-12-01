@@ -314,6 +314,15 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         h.isActive = true
         height = h
         landing(false)
+        #if KB_DEV
+        // A blank keyboard can leave no record: the appear record waits in memory until the keyboard closes. This one
+        // goes to the outbox (on disk) at once, so the next process sends it: iOS made this controller.
+        var load = launchInfo()
+        load["vc_ms"] = nil
+        load["will_ms"] = nil
+        logField("load", extra: load)
+        client.flush()
+        #endif
     }
 
     /// While the keyboard lands (see `landingMs`), every touch above the keys goes to the keys. Else only a touch
@@ -411,7 +420,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         firstTouchMs = 0
         Self.appears += 1
         logField("appear", extra: launchInfo().merging(windowState()) { a, _ in a })
-        client.sendOutbox()  // the log's batches that waited for the server (Outbox, ios/Shared/Client.swift)
+        client.flush()  // to the outbox now, as the load record; it also sends the batches that waited
         #endif
     }
 
