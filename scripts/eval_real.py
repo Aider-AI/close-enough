@@ -83,6 +83,7 @@ def main():
 
     pre_tokens = []
     rows, t0, started = [], time.time(), time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
+    shown = t0
     for i, c in enumerate(cases):
         if a.prefix:
             k = prefix.before(stamps, c.get("ts"))
@@ -92,10 +93,14 @@ def main():
             out = dec.decode(c["events"], c["context"], c["shorthand"], before=c.get("before", ""))
         else:
             out = dec.decode(c["events"], c["context"], c["shorthand"])
+        # The score lets two runs of the same decoder be compared case by case: a wider search that finds a text
+        # with a higher score shows that the narrower one missed it.
         rows.append({"set": c["set"], "ts": c.get("ts"), "ref": c["ref"], "hyp": out["text"], "ms": out["ms"],
-                     "passes": out.get("passes", 0)})
-        if (i + 1) % 100 == 0:
-            print(f"{i + 1}/{len(cases)} cases, {time.time() - t0:.0f} s", file=sys.stderr, flush=True)
+                     "passes": out.get("passes", 0), "score": out.get("score")})
+        if (i + 1) % 100 == 0 or time.time() - shown > 120:
+            shown, spent = time.time(), time.time() - t0
+            eta = time.strftime("%H:%M UTC", time.gmtime(t0 + spent * len(cases) / (i + 1)))
+            print(f"{i + 1}/{len(cases)} cases, {spent:.0f} s, done about {eta}", file=sys.stderr, flush=True)
     ms = sorted(r["ms"] for r in rows)
     text = (yardstick.report(rows) + f"\ndecode time per message: p50 {ms[len(ms) // 2]} ms, p90 "
             f"{ms[int(len(ms) * 0.9)]} ms, max {ms[-1]} ms; judge passes per message: "
