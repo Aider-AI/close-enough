@@ -130,6 +130,18 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     private let madeAt = CACurrentMediaTime()  // when iOS made this controller, on the clock of the touches' times
     private var appearedAt = 0.0  // viewDidAppear, on the same clock
     private var willAppearAt = 0.0  // viewWillAppear, on the same clock: the keyboard starts to slide in
+    // Whether the keys showed. The keyboard can stay blank until the user leaves the app. The "disappear" record
+    // gives the first draw of the keys and the frames that the main thread made from viewWillAppear on (a display
+    // link, for `frameWatchS` at most). Keys drawn with steady frames point at iOS; no draw, or a long gap between
+    // frames, points at this keyboard.
+    private var drawnAt = 0.0
+    private var drawnH = 0.0  // the keys' height at that draw
+    private var frameLink: CADisplayLink?
+    private var frames = 0
+    private var firstFrame = 0.0
+    private var lastFrame = 0.0
+    private var frameGapMax = 0.0
+    private static let frameWatchS = 5.0
     private var shownTouches = 0  // the touches on the keys since viewDidAppear
     private var firstTouchMs = 0.0  // the first of them, in ms on the same clock; 0 if none
     private static var appears = 0  // the appearances in this process; the first is a cold start
@@ -222,6 +234,13 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         (view as? UIInputView)?.allowsSelfSizing = true
         view.backgroundColor = Palette.board
         keys.delegate = self
+        #if KB_DEV
+        keys.onDraw = { [weak self] in
+            guard let self, self.drawnAt == 0 else { return }
+            self.drawnAt = CACurrentMediaTime()
+            self.drawnH = self.keys.bounds.height
+        }
+        #endif
         keys.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(keys)
 
@@ -305,8 +324,26 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         landing(true)
         #if KB_DEV
         willAppearAt = CACurrentMediaTime()
+        lastFrame = willAppearAt
+        frameLink?.invalidate()
+        frameLink = CADisplayLink(target: self, selector: #selector(frameTick))
+        frameLink?.add(to: .main, forMode: .common)
         #endif
     }
+
+    #if KB_DEV
+    @objc private func frameTick(_ link: CADisplayLink) {
+        let now = CACurrentMediaTime()
+        frameGapMax = max(frameGapMax, now - lastFrame)
+        lastFrame = now
+        if firstFrame == 0 { firstFrame = now }
+        frames += 1
+        if now - willAppearAt > Self.frameWatchS {
+            link.invalidate()
+            frameLink = nil
+        }
+    }
+    #endif
 
     override func viewWillLayoutSubviews() {
         super.viewWillLayoutSubviews()
@@ -379,6 +416,17 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
             "touches": shownTouches,
         ]
         if firstTouchMs > 0 { gone["first_touch_ms"] = Int(firstTouchMs - appearedAt * 1000) }
+        // From viewDidAppear: the keys' first draw and the first frame (negative: before it). The frames and the
+        // longest gap between them (the first gap from viewWillAppear) cover at most `frameWatchS`.
+        if drawnAt > 0 {
+            gone["drawn_ms"] = Int((drawnAt - appearedAt) * 1000)
+            gone["keys_h"] = Int(drawnH)
+        }
+        if firstFrame > 0 { gone["first_frame_ms"] = Int((firstFrame - appearedAt) * 1000) }
+        gone["frames"] = frames
+        gone["frame_gap_max_ms"] = Int(frameGapMax * 1000)
+        frameLink?.invalidate()
+        frameLink = nil
         logField("disappear", extra: gone)
         client.flush()
         #endif

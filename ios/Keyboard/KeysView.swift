@@ -21,6 +21,7 @@ protocol KeysViewDelegate: AnyObject {
 /// fingers at once, in touch-down order. It does not read the touches; the server does.
 final class KeysView: UIView {
     weak var delegate: KeysViewDelegate?
+    var onDraw: (() -> Void)?  // each draw of the keys (the Debug build logs the first: KeyboardViewController)
     let layout: Layout
     var layerName = "abc" { didSet { if layerName != oldValue { down.removeAll(); setNeedsDisplay() } } }
     static let insetY: CGFloat = 5  // the gap between a row's edge and its keys' tops and bottoms
@@ -128,6 +129,7 @@ final class KeysView: UIView {
     }
 
     override func draw(_ rect: CGRect) {
+        onDraw?()
         for (i, k) in keys.enumerated() {
             let r = frame(of: k).insetBy(dx: 3, dy: Self.insetY)
             Palette.shadow.setFill()
