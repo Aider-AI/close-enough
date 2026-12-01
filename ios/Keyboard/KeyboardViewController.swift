@@ -136,6 +136,8 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     // frames, points at this keyboard.
     private var drawnAt = 0.0
     private var drawnH = 0.0  // the keys' height at that draw
+    private var draws = 0  // the keys' draws since viewWillAppear, and the height at the last of them
+    private var lastDrawH = 0.0
     private var frameLink: CADisplayLink?
     private var frames = 0
     private var firstFrame = 0.0
@@ -236,7 +238,10 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         keys.delegate = self
         #if KB_DEV
         keys.onDraw = { [weak self] in
-            guard let self, self.drawnAt == 0 else { return }
+            guard let self else { return }
+            self.draws += 1
+            self.lastDrawH = self.keys.bounds.height
+            guard self.drawnAt == 0 else { return }
             self.drawnAt = CACurrentMediaTime()
             self.drawnH = self.keys.bounds.height
         }
@@ -325,6 +330,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         #if KB_DEV
         willAppearAt = CACurrentMediaTime()
         lastFrame = willAppearAt
+        (frames, firstFrame, frameGapMax, draws) = (0, 0, 0, 0)  // iOS can show one controller twice
         frameLink?.invalidate()
         frameLink = CADisplayLink(target: self, selector: #selector(frameTick))
         frameLink?.add(to: .main, forMode: .common)
@@ -332,6 +338,19 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     }
 
     #if KB_DEV
+    /// The window that iOS gave the keyboard. In a blank keyboard (12-01), the keys drew at the right height with
+    /// steady frames, and the grey on the screen was not the keyboard's own colour. So iOS may not show this window:
+    /// its scene state (-1 unattached, 0 active, 1 inactive, 2 background), size, alpha, and the light or dark style.
+    private func windowState() -> [String: Any] {
+        let w = view.window
+        return [
+            "win": w != nil, "win_h": Int(w?.bounds.height ?? -1), "win_hidden": w?.isHidden ?? true,
+            "win_alpha": Double(w?.alpha ?? -1), "scene": w?.windowScene?.activationState.rawValue ?? -9,
+            "view_alpha": Double(view.alpha), "view_hidden": view.isHidden,
+            "style": traitCollection.userInterfaceStyle.rawValue,
+        ]
+    }
+
     @objc private func frameTick(_ link: CADisplayLink) {
         let now = CACurrentMediaTime()
         frameGapMax = max(frameGapMax, now - lastFrame)
@@ -391,7 +410,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         shownTouches = 0
         firstTouchMs = 0
         Self.appears += 1
-        logField("appear", extra: launchInfo())
+        logField("appear", extra: launchInfo().merging(windowState()) { a, _ in a })
         client.sendOutbox()  // the log's batches that waited for the server (Outbox, ios/Shared/Client.swift)
         #endif
     }
@@ -430,6 +449,9 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         gone["keys_h_end"] = Int(keys.bounds.height)
         gone["view_h"] = Int(view.bounds.height)
         gone["height_c"] = Int(height?.constant ?? -1)
+        gone["draws"] = draws
+        gone["last_draw_h"] = Int(lastDrawH)
+        gone.merge(windowState()) { a, _ in a }
         frameLink?.invalidate()
         frameLink = nil
         logField("disappear", extra: gone)
