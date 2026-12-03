@@ -192,6 +192,13 @@ cases = [
     ("a high minus", Hand().tap("5", layer="123").at("123", "-", dy=-0.45).tap("6", layer="123"), "5-6"),
     # A "!" tapped low on its key, near the space bar, is still a "!".
     ("a low !", Hand().tap("so do that").at("123", "!", dy=0.25), "So do that!"),
+    # Any symbol is the key it lands on, as the keyboard shows it. Before this rule, the judge picked among the
+    # nearest keys. A lone tap after a cursor move gave the worst cases: a "/" tapped near the ":" became ":".
+    ("a lone / near the :", Hand().at("123", "/", dx=0.4), "/", "Send it to the team"),
+    ("a lone ; near the :", Hand().at("123", ";", dx=-0.45), ";", "Call me"),
+    ("a lone ? near the !", Hand().at("123", "?", dx=0.6), "?", "Great work"),
+    ("a ! near the ?", Hand().tap("who is it").at("123", "!", dx=-0.6), "Who is it!"),
+    ("a ! near the ? after a word", Hand().tap("really").at("123", "!", dx=-0.6), "Really!"),
     # A missing space (`split_min`): two tapped words with no space touch between them.
     ("a missing space", Hand().tap("labelsshould be"), "Labels should be"),
     ("a missing space in a sentence", Hand().tap("put it onthe table"), "Put it on the table"),

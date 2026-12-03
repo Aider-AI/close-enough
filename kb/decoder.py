@@ -160,9 +160,9 @@ class Touches:
       whose word the user kept (the event's "typed", `kept_word`) is that word only, and never a tap;
     - a letter tap (`is_tap`): a tap on the letters layer, or a slid swipe. `reads[i]` is its reading by the typist's
       tap model, with the hand's drift taken out;
-    - a symbol tap (`sym`): a tap on the 123 or #+= layer. `skeys[i]` holds its likeliest keys, read where it
-      landed. A symbol is tapped with care, and the offsets measured on fast letter taps pushed "/" toward ":"
-      ("1/2/3" read as "1:2:3").
+    - a symbol tap (`sym`): a tap on the 123 or #+= layer. `skeys[i]` holds the one key it landed on, as the
+      keyboard shows it (TapModel.keys). The offsets measured on fast letter taps are not used: they pushed "/"
+      toward ":" ("1/2/3" read as "1:2:3").
     """
 
     def __init__(self, events: list[dict], tm: TapModel, cfg: dict):
@@ -327,7 +327,7 @@ class Decoder:
                            top))
 
     def _symbol_arcs(self, t: Touches, i: int, out: list[Arc]) -> None:
-        """A tap on the 123 or #+= layer: its likeliest keys. The judge picks between close ones."""
+        """A tap on the 123 or #+= layer: the key it landed on (TapModel.keys), or ". " with the next tap."""
         if t.dot[i]:  # "1234", a space in 123, and a second space: ". ", as on iOS
             out.append(Arc(i + 2, "punct", (".",), t.space_lp(i) + t.space_lp(i + 1), "dot"))
         for rank, (key, lp) in enumerate(t.skeys[i]):

@@ -87,30 +87,10 @@ public struct TapModel {
                     keyLp: lp[best])
     }
 
-    /// The likeliest keys of another layer (digits, punctuation) for a tap. A digit is exactly the key that the tap
-    /// lands on (Layer.nearest, as the keyboard shows it): a tap on a digit key has no other key, and a tap on another
-    /// key has no digit. The judge must not change a number. As TapModel.keys in kb/taps.py.
-    public func keys(_ layer: Layer, _ x: Double, _ y: Double, floor: Double = log(0.03), top: Int = 3) -> [(key: String, lp: Double)] {
-        let hit = layer.nearest(x, y)
-        if Self.isDigit(hit) { return [(hit, 0)] }
-        let lp = logp(x, y, layer: layer)
-        let order = lp.indices.sorted { lp[$0] != lp[$1] ? lp[$0] > lp[$1] : $0 < $1 }.prefix(2 * top)
-        var best: [(key: String, lp: Double)] = []
-        for i in order {
-            if let j = best.firstIndex(where: { $0.key == layer.labels[i] }) {
-                let (a, b) = (max(best[j].lp, lp[i]), min(best[j].lp, lp[i]))
-                best[j].lp = a + log1p(exp(b - a))
-            } else {
-                best.append((layer.labels[i], lp[i]))
-            }
-        }
-        let ranked = best.enumerated().sorted { $0.element.lp != $1.element.lp ? $0.element.lp > $1.element.lp : $0.offset < $1.offset }
-            .prefix(top).map(\.element)
-        let out = ranked.enumerated().filter { ($0.offset == 0 || $0.element.lp >= floor) && !Self.isDigit($0.element.key) }
-            .map(\.element)
-        return out.isEmpty ? [(hit, 0)] : out
+    /// The key of another layer (digits, punctuation, symbols) that a tap lands on: exactly the key that the keyboard
+    /// shows for it (Layer.nearest), and no other for the judge to pick. The judge must not change what the user sees
+    /// typed: it moved a digit to the next digit, and made a "/" near the ":" into ":". As TapModel.keys in kb/taps.py.
+    public func keys(_ layer: Layer, _ x: Double, _ y: Double) -> [(key: String, lp: Double)] {
+        [(layer.nearest(x, y), 0)]
     }
-
-    /// A key of the digits 0 to 9.
-    static func isDigit(_ k: String) -> Bool { k.count == 1 && k >= "0" && k <= "9" }
 }
