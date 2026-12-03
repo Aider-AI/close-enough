@@ -1282,7 +1282,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
                 out.append(NSAttributedString(string: lead, attributes: [.font: font, .foregroundColor: UIColor.tertiaryLabel]))
                 x += width(lead)
             }
-            out.append(NSAttributedString(string: w, attributes: [.font: font, .foregroundColor: Palette.accent]))
+            out.append(NSAttributedString(string: w, attributes: [.font: font, .foregroundColor: Palette.accentText]))
             pickCells.append((w, x, x + width(w)))
             x += width(w)
         }
@@ -1627,7 +1627,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
             stripCells.append((c.event, x, x + widths[k]))
             x += widths[k]
         }
-        out.append(NSAttributedString(string: "▏", attributes: [.font: font, .foregroundColor: Palette.accent]))
+        out.append(NSAttributedString(string: "▏", attributes: [.font: font, .foregroundColor: Palette.accentText]))
         x += caret
         var end = tail.count
         if x + tailNeed > room {
@@ -1736,7 +1736,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
             afterSwipe = e.type == "swipe"
             text += gap + piece
             if !gap.isEmpty { out.append(Cell(ch: gap, color: .label)) }
-            let color = e.kept != nil ? Palette.accent : UIColor.label
+            let color = e.kept != nil ? Palette.accentText : UIColor.label
             out += piece.map { Cell(ch: String($0), color: color, event: e) }
         }
         return out

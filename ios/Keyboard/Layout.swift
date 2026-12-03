@@ -99,7 +99,10 @@ enum Palette {
     static let key = dynamic(0xffffff, 0x6c6c70)
     static let ctl = dynamic(0xabb1ba, 0x464649)
     static let text = dynamic(0x111111, 0xffffff)
-    static let accent = rgb(0x0a84ff)
+    static let accent = rgb(0x0a84ff)  // the fill of a pressed key and of shift in caps lock, under white
+    // Blue text on the board. In dark mode the key blue gives only 3.8:1 against the board and is hard to read, so
+    // the text uses a paler blue (7.2:1).
+    static let accentText = dynamic(0x0a84ff, 0x80c0ff)
     static let shadow = UIColor(white: 0, alpha: 0.3)
     static let trail = UIColor(red: 10 / 255, green: 132 / 255, blue: 1, alpha: 0.75)
 
