@@ -18,7 +18,7 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.1"
+    MARKETING_VERSION: "0.2"
     CURRENT_PROJECT_VERSION: "1"
     # The public commit that the build comes from, with "-dirty" for changes not yet committed. scripts/ios.sh sets
     # it. The home screen shows it, and the Debug keyboard puts it in each log record.
