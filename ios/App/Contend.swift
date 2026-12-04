@@ -2,7 +2,7 @@
 import Foundation
 
 /// A test from the Mac: `devicectl device process launch ... -- --contend` times the keyboard's judge setup (6 threads,
-/// one pool that polls, 32 tokens to a call) while other threads keep cores busy. It runs each case with llama.cpp's
+/// one thread pool, 32 tokens to a call) while other threads keep cores busy. It runs each case with llama.cpp's
 /// own barrier, which spins only, and with the barrier that yields (scripts/build_llama.sh). A screen recording
 /// made the keyboard's judge 30 to 400 times slower. The lines go to Documents/contend.txt.
 enum Contend {
@@ -30,7 +30,7 @@ enum Contend {
         let spins0 = LlamaJudge.barrierSpins  // the build's own limit, put back at the end
         say("the build's barrier spins: \(spins0)")
         do {
-            let judge = try LlamaJudge(gguf: gguf, nCtx: 2048, rows: 1024, nBatch: 32, threads: 6, pool: 50)
+            let judge = try LlamaJudge(gguf: gguf, nCtx: 2048, rows: 1024, nBatch: 32, threads: 6, pool: 0)
             // Two rounds, the cases interleaved, each after 3 calls that are not timed: the chip's clock rises with
             // work, so the first case of a run would read slow.
             for round in 1...2 {

@@ -4,7 +4,7 @@ import KBDecoder
 
 /// A test from the Mac: `devicectl device process launch ... -- --replay` runs the keyboard's logged decode requests
 /// (Documents/replay-in.jsonl) in order, through the keyboard's decoder setup (LocalDecoder.loaded: 6 threads, one
-/// pool that polls, the learned adapter), on a thread at userInteractive. Each decode's time and judge work goes to
+/// thread pool, the learned adapter), on a thread at userInteractive. Each decode's time and judge work goes to
 /// Documents/replay-out.jsonl. It times decodes with nothing else going on: during a screen recording, one rough
 /// decode took 26 s.
 enum Replay {
@@ -46,7 +46,7 @@ enum Replay {
             let reader = try Reader(url: readerURL, lexicon: lex)
             var lora = keys.path(forResource: "judge-lora", ofType: "gguf"), adapter = "the build's"
             if let l = LearnStore.learned() { lora = l.path; adapter = l.id }
-            let judge = try LlamaJudge(gguf: gguf, nCtx: 2048, rows: 1024, nBatch: 32, threads: 6, pool: 50, lora: lora,
+            let judge = try LlamaJudge(gguf: gguf, nCtx: 2048, rows: 1024, nBatch: 32, threads: 6, pool: 0, lora: lora,
                                        loraScale: 0.5)
             let bench = judge.bench()
             let dec = TouchDecoder(builder: builder, judge: judge)

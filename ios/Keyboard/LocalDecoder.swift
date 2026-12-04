@@ -51,8 +51,10 @@ final class LocalDecoder: @unchecked Sendable {
             let builder = LatticeBuilder(lex: lex, layers: try Layer.load(layoutURL), cases: try CaseTable(url: formsURL),
                                          spellLex: spell)
             reader = try Reader(url: readerURL, lexicon: lex)
-            // The phone's setup: 6 threads, 32 tokens to a call, one thread pool that polls, made on
-            // this thread so that its threads take its QoS. 2,048 cells: a decode of a long message used 1,333.
+            // The phone's setup: 6 threads, 32 tokens to a call, and one thread pool, made on this thread so that
+            // its threads take its QoS. The pool's threads sleep as soon as a call ends (poll 0): on the phone,
+            // polling at 50 cost 13% more energy and gave the same waits (App/EnergyTest.swift). 2,048 cells: a
+            // decode of a long message used 1,333.
             // The user's own adapter, at the recipe's scale: the one that the app learned on this phone (Debug;
             // LearnStore), else the one the build carries (Debug; ios/project.yml), else none.
             var lora = b.path(forResource: "judge-lora", ofType: "gguf")
@@ -62,7 +64,7 @@ final class LocalDecoder: @unchecked Sendable {
                 judgeID = "\(Self.bundleJudgeID.split(separator: " ").prefix(2).joined(separator: " ")) \(l.id)"
             }
             #endif
-            let judge = try LlamaJudge(gguf: gguf, nCtx: 2048, rows: 1024, nBatch: 32, threads: 6, pool: 50,
+            let judge = try LlamaJudge(gguf: gguf, nCtx: 2048, rows: 1024, nBatch: 32, threads: 6, pool: 0,
                                        lora: lora, loraScale: 0.5)
             self.judge = judge
             decoder = TouchDecoder(builder: builder, judge: judge)

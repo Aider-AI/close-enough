@@ -262,7 +262,7 @@ final class Learner: ObservableObject, @unchecked Sendable {
             rec["words"] = cases.reduce(0) { $0 + $1.ref.split(separator: " ").count }
             var errors: [Int] = []
             for (name, lora) in [("without the adapter", nil as String?), ("with the new adapter", candidate.path)] {
-                let j = try LlamaJudge(gguf: gguf, nCtx: 2048, rows: 1024, nBatch: 32, threads: 6, pool: 50, lora: lora,
+                let j = try LlamaJudge(gguf: gguf, nCtx: 2048, rows: 1024, nBatch: 32, threads: 6, pool: 0, lora: lora,
                                        loraScale: 0.5)
                 let dec = TouchDecoder(builder: builder, judge: j)
                 var e = 0

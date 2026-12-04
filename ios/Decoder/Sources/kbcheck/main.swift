@@ -22,7 +22,7 @@ func spellLex(_ dir: URL, _ lex: Lexicon) throws -> Lexicon? {
 }
 func q(_ xs: [Double], _ p: Double) -> Double { let s = xs.sorted(); return s[min(s.count - 1, Int(Double(s.count) * p))] }
 
-// The judge's speed while other threads keep cores busy: the phone's setup (one pool that polls, 32 tokens to a
+// The judge's speed while other threads keep cores busy: the phone's setup (one thread pool, 32 tokens to a
 // call), `threads` judge threads, `busy` spinning threads at userInteractive. ggml's barrier spins with no yield, so
 // a judge thread that loses its core holds back the others. A screen recording on the phone once stalled the judge
 // this way.
@@ -32,7 +32,7 @@ func q(_ xs: [Double], _ p: Double) -> Double { let s = xs.sorted(); return s[mi
 if args.count == 5 || args.count == 6, args[1] == "contend" {
     let threads = Int32(args[3])!, busy = Int(args[4])!
     if args.count == 6 { LlamaJudge.setBarrierSpins(Int32(args[5])!) }
-    let judge = try LlamaJudge(gguf: args[2], nCtx: 2048, rows: 1024, nBatch: 32, threads: threads, pool: 50)
+    let judge = try LlamaJudge(gguf: args[2], nCtx: 2048, rows: 1024, nBatch: 32, threads: threads, pool: 0)
     final class Flag: @unchecked Sendable { var stop = false }
     let flag = Flag()
     var spinners: [Thread] = []
