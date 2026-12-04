@@ -29,16 +29,27 @@ enum EnergyTest {
     }
 
     static let cases = [
-        Case(name: "6 threads, poll 50, spin 0.4 s", threads: 6, poll: 50, warmS: 0.4),
-        Case(name: "6 threads, poll 50, no spin", threads: 6, poll: 50, warmS: 0),
-        Case(name: "6 threads, poll 0, no spin", threads: 6, poll: 0, warmS: 0),
-        Case(name: "4 threads, poll 0, no spin", threads: 4, poll: 0, warmS: 0),
-        Case(name: "2 threads, poll 0, no spin", threads: 2, poll: 0, warmS: 0),
-        Case(name: "6 threads, poll 50, spin 0.4 s, again", threads: 6, poll: 50, warmS: 0.4),
+        Case(name: "6 threads, poll 50", threads: 6, poll: 50, warmS: 0),
+        Case(name: "6 threads, poll 0", threads: 6, poll: 0, warmS: 0),
+        Case(name: "4 threads, poll 50", threads: 4, poll: 50, warmS: 0),
+        Case(name: "4 threads, poll 0", threads: 4, poll: 0, warmS: 0),
+        Case(name: "6 threads, poll 50, again", threads: 6, poll: 50, warmS: 0),
     ]
+
+    /// How often the app went to the background. iOS suspends a background app, so a case that it touches waits
+    /// with the CPU idle: its waits and its energy do not count.
+    final class Backgrounds: @unchecked Sendable {
+        private let lock = NSLock()
+        private var n = 0
+        func add() { lock.lock(); n += 1; lock.unlock() }
+        var count: Int { lock.lock(); defer { lock.unlock() }; return n }
+    }
+    static let backgrounds = Backgrounds()
 
     static func start() {
         DispatchQueue.main.async { UIApplication.shared.isIdleTimerDisabled = true }
+        NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil,
+                                               queue: .main) { _ in backgrounds.add() }
         let t = Thread { run() }
         t.qualityOfService = .userInteractive
         t.stackSize = 4 << 20
@@ -144,7 +155,7 @@ enum EnergyTest {
                         return r
                     }
                     Thread.sleep(forTimeInterval: 1)
-                    let e0 = ProcessEnergy.read(), k0 = judge.tokensFed
+                    let e0 = ProcessEnergy.read(), k0 = judge.tokensFed, b0 = backgrounds.count
                     let t0 = now()
                     var waits: [Double] = [], finalWaits: [Double] = [], decodeS = 0.0, spinS = 0.0, same = 0
                     var free = 0.0  // when the last decode ended, in s from t0
@@ -180,6 +191,8 @@ enum EnergyTest {
                     got["final_wait_ms"] = pct(finalWaits)
                     got["same_text"] = same
                     got["thermal"] = info.thermalState.rawValue
+                    got["backgrounds"] = backgrounds.count - b0
+                    got["waits_over_5s"] = (waits + finalWaits).filter { $0 > 5000 }.count
                 }
                 put(got)
                 Thread.sleep(forTimeInterval: 2)
