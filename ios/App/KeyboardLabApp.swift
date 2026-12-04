@@ -11,6 +11,7 @@ struct KeyboardLabApp: App {
         _ = LearnStore.dir  // makes the shared folder, or moves an earlier build's files into it
         if ProcessInfo.processInfo.arguments.contains("--contend") { Contend.start() }  // a test from the Mac (Contend.swift)
         if ProcessInfo.processInfo.arguments.contains("--replay") { Replay.start() }  // a test from the Mac (Replay.swift)
+        if ProcessInfo.processInfo.arguments.contains("--energy") { EnergyTest.start() }  // a test from the Mac (EnergyTest.swift)
     }
     #endif
 

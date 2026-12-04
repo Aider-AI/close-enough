@@ -167,7 +167,7 @@ final class LocalDecoder: @unchecked Sendable {
             let ms = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
             throw Stopped(extra: ["ms": (ms * 10).rounded() / 10, "stopped": true, "judge_ms": ((judge.runMs - j0) * 10).rounded() / 10,
                                   "judge_tokens": judge.tokensFed - k0, "source": Self.source, "model": "phone: reader+smollm2-135m-q8",
-                                  "judge": self.judgeID])
+                                  "judge": self.judgeID].merging(ProcessEnergy.fields()) { a, _ in a })
             #else
             throw Stopped(extra: [:])
             #endif
@@ -187,7 +187,7 @@ final class LocalDecoder: @unchecked Sendable {
                         // Where the time went, for the typing log: inside llama.cpp, in the reader, and the judge's load.
                         "judge_ms": r1(judge.runMs - j0), "judge_tokens": judge.tokensFed - k0, "judge_fulls": judge.fulls - f0,
                         "prompt_tokens": judge.promptTokens, "rows": judge.liveRows, "reader_ms": r1(readMs), "load_ms": r1(loadMs), "bench_ms_per_token": (benchMs * 100).rounded() / 100,
-                        "thermal": ProcessInfo.processInfo.thermalState.rawValue])
+                        "thermal": ProcessInfo.processInfo.thermalState.rawValue].merging(ProcessEnergy.fields()) { a, _ in a })
         #endif
     }
 }

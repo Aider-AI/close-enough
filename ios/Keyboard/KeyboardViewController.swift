@@ -993,6 +993,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
             "ts": Date().timeIntervalSince1970,
         ]
         rec.merge(extra) { _, new in new }
+        rec.merge(ProcessEnergy.fields()) { a, _ in a }  // the energy so far: a stretch's energy is a difference
         queue(rec)
     }
 
