@@ -99,8 +99,17 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     /// typed as two messages would split in two.
     private var sep: String {
         guard let c = beforeEnd, !c.isWhitespace, let first = liveEvents.first else { return "" }
+        if isSpace(first) && startsWithDot { return "" }  // two quick spaces after the word before: ". "
         if first.type == "swipe" || isSpace(first) || ".,!?;:".contains(c) { return " " }
         return ""
+    }
+    /// The message starts with ". " for two quick spaces after the word before it: as the newest decode of its first
+    /// two touches or more has it, else by the nearest keys. The decoder reads a space tap by the typist's fitted
+    /// offsets, so the two can differ.
+    private var startsWithDot: Bool {
+        let live = liveEvents
+        if let d = newestDecode(live), d.ids.count >= 2 { return d.text.hasPrefix(".") }
+        return isDot(live, 1)
     }
     // The text before the message, as much as the app gives (at most `beforeMax` characters). The judge reads it
     // first, so a word fixed in mid-sentence is read in its sentence.
@@ -152,7 +161,18 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     private var msgTraits: [String: String] = [:]
     #endif
     private var shown = ""  // what this message has put before the cursor, `sep` included
-    private var decodes: [(ids: [Int], text: String)] = []  // this message's decodes, oldest first
+    // This message's decodes, oldest first. `head` is the text before the word in progress (TouchDecoder.head).
+    private var decodes: [(ids: [Int], text: String, head: String?, final: Bool)] = []
+    // The word in progress shows its keys as typed, so that it does not change under the finger, and so that a
+    // prefix typed in a search field to get the app's suggestions stays as typed. Its decoded reading replaces it
+    // when the word ends (a space, a mark, a swipe), at return or a cursor move, or `revealMs` after the last touch
+    // with the exact decode in. In a search field it waits for the word's end. A message's last word is often sent
+    // with the app's own button, which the keyboard does not see: of 358 phone sends, 27 ended in a word that only
+    // the exact decode fixed. The time from their last tap to the send was p10 1.0 s, p50 2.0 s.
+    private static let revealMs = 1000
+    private var revealed = false  // the word in progress shows as decoded
+    private var revealDue = false  // `revealMs` has passed: the word shows as decoded once the exact decode is in
+    private var revealTask: Task<Void, Never>?
     private var decodedSeq = -1
     private var finalSeq = -1
     private var failedSeq = -1
@@ -505,6 +525,8 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         LocalDecoder.shared.warm()
         pick = nil  // the touches type over the selection
         idle?.cancel()  // a finger is down, so the message is not finished: no exact decode yet
+        revealTask?.cancel()  // and the word in progress stays as typed
+        revealDue = false
         closeForCursor()
         if !events.isEmpty && !fieldMatches() { endMessage("moved") }
         #if KB_DEV
@@ -576,6 +598,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
             apply("", now: true)
             resetMessage()
         } else {
+            revealed = true
             apply(target(), now: true)
             endMessage("cursor")
         }
@@ -664,9 +687,12 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
             deleteOutside()
             return
         }
+        // A word that shows as decoded stays so: a backspace over the space after it does not bring back its keys.
+        let live = liveEvents
+        let keep = revealed || runStart(live) == live.count
         e.deleted = true
         e.deletedAt = Int64(Date().timeIntervalSince1970 * 1000)
-        changed()
+        changed(keep: keep)
     }
 
     private func returnKey() {
@@ -674,6 +700,10 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         Task { [weak self] in
             guard let self else { return }
             await self.awaitFinal(m)
+            if m == self.message && !self.liveEvents.isEmpty {  // return ends the word in progress
+                self.revealed = true
+                self.apply(self.target())
+            }
             await self.awaitWrite(m)
             if m == self.message { self.endMessage("return") }
             self.textDocumentProxy.insertText("\n")
@@ -694,10 +724,12 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         }
     }
 
-    private func changed() {
+    /// `keep`: a word that shows as decoded stays so (a backspace).
+    private func changed(keep: Bool = false) {
         seq += 1
         idle?.cancel()
         wantFinal = false
+        scheduleReveal(keep: keep)
         if liveEvents.isEmpty {  // every touch of the message is deleted
             apply("", now: true)
             resetMessage()
@@ -707,6 +739,29 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         apply(target())
         decode(final: false)
         scheduleIdle()
+    }
+
+    /// The word in progress keeps its keys as typed until `revealMs` after this change (revealMs), or stays as
+    /// decoded (`keep`).
+    private func scheduleReveal(keep: Bool = false) {
+        revealed = keep
+        revealDue = false
+        revealTask?.cancel()
+        revealTask = nil
+        let p = textDocumentProxy
+        if keep || p.keyboardType == .webSearch || [.search, .google, .yahoo].contains(p.returnKeyType ?? .default) {
+            return
+        }
+        let m = message
+        revealTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(KeyboardViewController.revealMs))
+            guard let self, !Task.isCancelled, m == self.message, self.down.isEmpty else { return }
+            self.revealDue = true
+            if self.finalSeq == self.seq {
+                self.revealed = true
+                self.apply(self.target())
+            }
+        }
     }
 
     private func scheduleIdle() {
@@ -723,18 +778,29 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     private func target() -> String {
         let live = liveEvents
         guard !live.isEmpty else { return "" }
-        let ids = live.map(\.id)
         var text = "", used = 0
-        if let d = decodes.last(where: { $0.ids.count <= ids.count && Array(ids.prefix($0.ids.count)) == $0.ids }),
-           !d.ids.isEmpty {
-            text = d.text
+        if let d = newestDecode(live), !d.ids.isEmpty {
             used = d.ids.count
-            if !text.isEmpty && isSpace(live[used - 1]) { text += " " }  // the decode drops a trailing space
+            // The decode's word in progress (from touch p on) shows its keys, after the decode's text before it,
+            // until the decode of its end (a later touch) or `revealed`.
+            let p = runStart(Array(live.prefix(used)))
+            if let head = d.head, p < used, !revealed {
+                var word = live[p..<used].map { $0.shift != nil ? nearest($0).uppercased() : nearest($0) }.joined()
+                // The decode's capital at a sentence's start: "also" shows "Also" at once, as iOS's shift gives it.
+                if d.text.hasPrefix(head), d.text.dropFirst(head.count).first?.isUppercase == true {
+                    word = word.prefix(1).uppercased() + word.dropFirst()
+                }
+                text = head + word
+            } else {
+                text = d.text
+                if !text.isEmpty && isSpace(live[used - 1]) { text += " " }  // the decode drops a trailing space
+            }
         }
         for k in used..<live.count where live[k].type == "tap" {
             let c = nearest(live[k])
             if c == " " && (text.isEmpty || text.hasSuffix(" ")) {
                 if text.hasSuffix(" ") && !text.hasSuffix(". ") && isDot(live, k) { text = String(text.dropLast()) + ". " }
+                if text.isEmpty && k == 1 && startsWithDot { text = ". " }  // after the word before the message (sep)
                 continue
             }
             text += live[k].shift != nil ? c.uppercased() : c
@@ -745,12 +811,29 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         return sep + text
     }
 
-    /// Touches k - 1 and k are two quick space taps after a word: they type ". ", as the decoder will.
+    /// The newest decode of the first touches of `live`.
+    private func newestDecode(_ live: [TouchEvent]) -> (ids: [Int], text: String, head: String?, final: Bool)? {
+        let ids = live.map(\.id)
+        return decodes.last(where: { $0.ids.count <= ids.count && Array(ids.prefix($0.ids.count)) == $0.ids })
+    }
+
+    /// Touches k - 1 and k are two quick space taps after a word: they type ". ", as the decoder will. The word can
+    /// be in the field before the message: a cursor move or an edit ends a message.
     private func isDot(_ live: [TouchEvent], _ k: Int) -> Bool {
-        guard k >= 2, isSpace(live[k]), isSpace(live[k - 1]), live[k].pts[0][2] - live[k - 1].pts[0][2] <= Self.dotMs
+        guard k >= 1, k < live.count, isSpace(live[k]), isSpace(live[k - 1]),
+              live[k].pts[0][2] - live[k - 1].pts[0][2] <= Self.dotMs
         else { return false }
+        if k == 1 { return beforeEnd.map { $0.isLetter || $0.isNumber } == true }
         let w = live[k - 2]
         return w.type == "swipe" || nearest(w).first.map { $0.isLetter || $0.isNumber } == true
+    }
+
+    /// The first of the message's trailing letter taps: the word in progress (TouchDecoder.runStart).
+    private func runStart(_ live: [TouchEvent]) -> Int {
+        var p = live.count
+        while p > 0, live[p - 1].type == "tap", live[p - 1].layer == "abc", nearest(live[p - 1]).allSatisfy(\.isLetter),
+              !nearest(live[p - 1]).isEmpty { p -= 1 }
+        return p
     }
 
     private func nearest(_ e: TouchEvent) -> String {
@@ -1404,6 +1487,10 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         wantFinal = false
         idle?.cancel()
         idle = nil
+        revealTask?.cancel()
+        revealTask = nil
+        revealed = false
+        revealDue = false
         literal = ""
         message += 1
         render()
@@ -1530,10 +1617,11 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
                 self.note = err
                 self.render()
             } else if m == self.message {
-                self.decodes.append((ids, out.text ?? ""))
+                self.decodes.append((ids, out.text ?? "", out.head, fin))
                 if self.decodes.count > 64 { self.decodes.removeFirst(self.decodes.count - 64) }
                 self.decodedSeq = s
                 if fin { self.finalSeq = s }
+                if fin && s == self.seq && self.revealDue { self.revealed = true }
                 self.literal = out.literal ?? ""
                 self.model = out.model ?? ""
                 for (e, w) in zip(live.filter { $0.type == "swipe" }, out.swipes ?? []) { e.word = w }

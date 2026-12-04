@@ -1,8 +1,8 @@
 """Four keyboard rules in the decoder (kb/decoder.py), as iOS has them, the keys of the "#+=" layer, and taps
 that the decoder got wrong in real phone typing.
 
-- Two quick space taps after a word or a number type ". " (`dot_ms`). A slow second tap, or two spaces after a
-  comma, stay a space.
+- Two quick space taps after a word or a number type ". " (`dot_ms`), also when the word is in the field before the
+  message. A slow second tap, or two spaces after a comma, stay a space.
 - The shift key: an event's "shift" is "once" (capitalize the word that the touch begins) or "lock" (upper-case it).
 - The message's first word gets a capital only when the text before it (`before`) ends a sentence.
 - "i" and its contractions become "I".
@@ -111,6 +111,11 @@ cases = [
     ("a slow second space", Hand().tap("hi").tap(" ").tap(" ", gap=1500).tap("there"), "Hi there"),
     ("two spaces after a comma", Hand().tap("hi,").tap("  ").tap("there"), "Hi, there"),
     ("two quick spaces after a swipe", Hand().swipe("hello").tap("  ").swipe("there"), "Hello. There"),
+    # The word can be in the field before the message: a cursor move or an edit ends a message. The keyboard puts
+    # no space of its own before the period.
+    ("two quick spaces after a word in the field", Hand().tap("  ").tap("then"), ". Then", "it is done"),
+    ("two quick spaces alone after a word in the field", Hand().tap("  "), ".", "it is done"),
+    ("two quick spaces after a space in the field", Hand().tap("  ").tap("then"), "then", "it is done "),
     ("shift once, taps", Hand().tap("hi ").tap("t", shift="once").tap("here"), "Hi There"),
     # A word has the forms that English text writes it in, each at a cost (kb/case_forms.tsv.gz). Before that table,
     # every word of up to 4 letters had an all-caps form: "pawn to" came out "PAWN TO", and "hi" next to a
@@ -253,6 +258,21 @@ for text, start, want in text_cases:
     got = capitalize(text, start)
     bad += got != want
     print(f"{'ok  ' if got == want else 'FAIL'} capitalize({text!r}): {got!r}" + ("" if got == want else f" (want {want!r})"))
+
+# The text before the word in progress ("head"): the keyboard shows that word's taps as typed after it, until the
+# word ends. None when the message ends in no letter tap.
+head_cases = [
+    ("a word in progress", Hand().tap("hello wor"), "Hello "),
+    ("the first word in progress", Hand().tap("wor"), ""),
+    ("a word after two quick spaces", Hand().tap("hi  th"), "Hi. "),
+    ("a word after a comma", Hand().tap("hi,th"), "Hi, "),
+    ("no word in progress", Hand().tap("hello "), None),
+]
+for name, hand, want in head_cases:
+    for final in (False, True):
+        got = dec.decode(hand.events, [], False, final=final)["head"]
+        bad += got != want
+        print(f"{'ok  ' if got == want else 'FAIL'} head, {name}, final {final}: {got!r}" + ("" if got == want else f" (want {want!r})"))
 
 # A swipe kept while a rough decode holds the earlier words (`hold_words`): the next decode must show it, with no
 # hold tried. An earlier hold compared touch ids only. It then tried to keep the old text, failed, and decoded

@@ -8,7 +8,7 @@ with the text that kb/decoder.py gives with the llama.cpp judge, and every piece
 ("!!"). The search reads such text in the tokenizer's own tokens, which can differ from its pieces' tokens.
 
 {"tokens": {text: ids}, "prompts": {text: ids}, "messages": [{"touches", "swipes", "requests": [
-    {"ev", "final", "before", "context", "text", "held", "passes", "ms"}]}]}
+    {"ev", "final", "before", "context", "text", "held", "head", "passes", "ms"}]}]}
 "ev" holds a request's live touches as indices into "touches"; a swipe carries "sw", an index into "swipes" (the
 reader's candidates). The cases are the user's typing, so the name must contain "sends".
 """
@@ -81,6 +81,7 @@ def main():
             prompts[J.prompt_text] = list(J.prompt_ids)
             reqs.append({"ev": live, "final": bool(r.get("final")), "before": before, "context": ctx,
                          "shorthand": bool(r.get("shorthand")), "text": res["text"], "held": res["held"],
+                         "head": res["head"],
                          "passes": res["passes"], "ms": res["ms"]})
         out.append({"touches": touches, "swipes": swipes, "requests": reqs})
     a.out.write_text(json.dumps({"tokens": toks, "prompts": prompts, "messages": out}))

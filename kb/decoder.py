@@ -165,7 +165,7 @@ class Touches:
       toward ":" ("1/2/3" read as "1:2:3").
     """
 
-    def __init__(self, events: list[dict], tm: TapModel, cfg: dict):
+    def __init__(self, events: list[dict], tm: TapModel, cfg: dict, after_word: bool = False):
         c = self.cfg = cfg
         self.events, self.n = events, len(events)
         layer = [e.get("layer", "abc") for e in events]
@@ -197,10 +197,12 @@ class Touches:
         # A tap is in one dot at most. With three quick space taps, both pairs passed (the fitted offsets can read
         # the first space as a letter, which ends a word). The pairs share a tap, so no path reached the message's
         # end: the search ran with no pruning, on 5,600 judge tokens, and gave an empty text.
+        # The word can be in the field before the message (`after_word`): a cursor move or an edit ends a message,
+        # and two spaces after "word" then typed one space.
         self.dot = []
         for i in range(self.n):
-            self.dot.append(i > 0 and not self.dot[i - 1] and self.clear_space(i) and self.clear_space(i + 1)
-                            and self.word_end(i - 1)
+            after = (not self.dot[i - 1] and self.word_end(i - 1)) if i > 0 else after_word
+            self.dot.append(after and self.clear_space(i) and self.clear_space(i + 1)
                             and events[i + 1]["pts"][0][2] - events[i]["pts"][0][2] <= c["dot_ms"])
         self.taken = {i + d for i in range(self.n) if self.dot[i] for d in (0, 1)}
 
@@ -272,6 +274,7 @@ class Decoder:
         self.lock = threading.Lock()
         self.abc = get_layer("abc")
         self.fresh_line = False
+        self.after_word = False  # the field's text before the message ends in a letter or a digit (Touches)
         self.sess: dict | None = None  # the memory of the current typing session
         self.fits: dict[str, tuple[TapModel, int]] = {}  # per session: the typist's tap model, and the taps it saw
         # per session: the last decode's touch ids, and the (position, text, space due) at each start of a word on
@@ -282,7 +285,7 @@ class Decoder:
     def lattice(self, events: list[dict], taps: TapModel | None = None, shorthand: bool = False) -> list[list[Arc]]:
         """arcs[i]: the arcs that start at position i, for every position some path can reach.
         With `shorthand`, a run of taps may also be an abbreviation: its expansions become candidates."""
-        t = Touches(events, taps or self.taps, self.cfg)
+        t = Touches(events, taps or self.taps, self.cfg, self.after_word)
         arcs: list[list[Arc]] = [[] for _ in range(t.n)]
         reach = [False] * (t.n + 1)
         reach[0] = True
@@ -894,10 +897,7 @@ class Decoder:
         ids = _ids(live)
         if kept is None or any(e.get("t") is None for e in live):
             return None
-        p = len(live)
-        while (p > 0 and live[p - 1]["type"] == "tap" and live[p - 1].get("layer", "abc") == "abc"
-               and self.abc.nearest(*live[p - 1]["pts"][0][:2]).isalpha()):
-            p -= 1
+        p = self._run_start(live)
         old, nodes = kept
         at = [nd for nd in nodes if 0 < nd[0] <= min(p, len(old))]
         if p == len(live) or not at:
@@ -948,6 +948,7 @@ class Decoder:
         with self.lock:
             # The message starts a line of the field: the judge then reads its first word with no space before it.
             self.fresh_line = self.cfg["use_before"] and before.rstrip(" \t").endswith("\n")
+            self.after_word = before[-1:].isalnum()
             self.judge.set_prompt(self.prompt(context, before if self.cfg["use_before"] else "", self.cfg["header"]))
             passes = self.judge.passes
             lat = self._lattice_for(live, shorthand, session, final)
@@ -995,4 +996,36 @@ class Decoder:
             h = prev
         text = finish(best.text, first, before)
         return {"text": text, "score": best.score, "model": self.name, "ms": round(1000 * (time.perf_counter() - t0)),
-                "lattice_ms": round(1000 * (t1 - t0)), "passes": passes, "words": words[::-1], "held": held}
+                "lattice_ms": round(1000 * (t1 - t0)), "passes": passes, "words": words[::-1], "held": held,
+                "head": self._head(live, best, before)}
+
+    def _run_start(self, live: list[dict]) -> int:
+        """The first of the message's trailing letter taps: the word in progress. len(live) if there is none."""
+        p = len(live)
+        while (p > 0 and live[p - 1]["type"] == "tap" and live[p - 1].get("layer", "abc") == "abc"
+               and self.abc.nearest(*live[p - 1]["pts"][0][:2]).isalpha()):
+            p -= 1
+        return p
+
+    def _head(self, live: list[dict], best: Hyp, before: str) -> str | None:
+        """The text before the word in progress, as the field shows it, with the space due before that word. The
+        keyboard shows the word's own taps after it until the word ends, so that a word does not change under the
+        finger. None if the message ends in no letter tap, or if a word on the best path crosses the word's start."""
+        p = self._run_start(live)
+        if p == len(live):
+            return None
+        h, pos = best, len(live)
+        while h.back and pos > p:
+            h, pos = h.back[0], h.back[1]
+        if pos != p:
+            return None
+        if not h.text.strip():
+            return ""
+        first, g = None, h
+        while g.back:
+            prev, _, arc, form = g.back
+            if arc.kind == "word":
+                first = (arc.texts[0], form)
+            g = prev
+        gap = " " if h.space or h.last in ("punct", "word") else ""  # as _join puts a tapped word after it
+        return finish(h.text, first, before) + gap

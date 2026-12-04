@@ -176,7 +176,7 @@ final class LocalDecoder: @unchecked Sendable {
         let ms = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
         let model = "phone: reader+smollm2-135m-q8"
         let reply = DecodeReply(text: res.text, literal: dec.literal(req.events, swipes: swipes), swipes: swipes, model: model,
-                                ms: ms, error: nil)
+                                ms: ms, error: nil, head: res.head)
         #if !KB_DEV
         _ = (j0, k0, f0, readMs)  // the typing log's numbers: Debug build only
         return (reply, [:])

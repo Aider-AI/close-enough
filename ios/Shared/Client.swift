@@ -8,6 +8,7 @@ struct DecodeReply: Decodable {
     let model: String?
     let ms: Double?
     let error: String?
+    var head: String? = nil  // the text before the word in progress (TouchDecoder.head)
 }
 
 #if KB_DEV

@@ -102,7 +102,7 @@ struct Touches {
         zip(pts, pts.dropFirst()).reduce(0) { $0 + hypot($1.1[0] - $1.0[0], $1.1[1] - $1.0[1]) }
     }
 
-    init(_ events: [Touch], _ tm: TapModel, _ cfg: Settings, _ layers: [String: Layer]) {
+    init(_ events: [Touch], _ tm: TapModel, _ cfg: Settings, _ layers: [String: Layer], afterWord: Bool = false) {
         self.events = events; n = events.count; self.cfg = cfg; self.layers = layers
         keptWord = events.map { $0.isSwipe && !($0.typed ?? "").isEmpty ? $0.typed : nil }
         slid = []
@@ -134,9 +134,10 @@ struct Touches {
             asTyped.append(isTap[i] && !e.isSwipe && !t.isEmpty ? t : nil)
         }
         // A tap is in one dot at most: with three quick space taps, two dots that share a tap left no path to the
-        // message's end (kb/decoder.py).
+        // message's end (kb/decoder.py). The word can be in the field before the message (`afterWord`).
         for i in 0..<n {
-            dot.append(i > 0 && !dot[i - 1] && clearSpace(i) && clearSpace(i + 1) && wordEnd(i - 1)
+            let after = i > 0 ? !dot[i - 1] && wordEnd(i - 1) : afterWord
+            dot.append(after && clearSpace(i) && clearSpace(i + 1)
                 && events[i + 1].pts[0][2] - events[i].pts[0][2] <= cfg.dotMs)
         }
         for i in 0..<n where dot[i] { taken.insert(i); taken.insert(i + 1) }
@@ -182,6 +183,8 @@ public final class LatticeBuilder {
     public let lex: Lexicon, matcher: TapMatcher, layers: [String: Layer], cases: CaseTable
     public let spellMatcher: TapMatcher?  // the trie of skeletons, if the caller gave one (`spell`)
     public var cfg: Settings
+    /// The field's text before the message ends in a letter or a digit: two quick spaces at its start type ". ".
+    public var afterWord = false
     public let base: TapModel  // the tap model with no typist's offsets
     let index: [String: Int]
     var runs: [Int: (L: [[Float]], run: TapMatcher.Run)] = [:], spellRuns: [Int: (L: [[Float]], run: TapMatcher.Run)] = [:]
@@ -198,7 +201,7 @@ public final class LatticeBuilder {
 
     /// arcs[i]: the arcs that start at position i, for every position that some path can reach.
     public func lattice(_ events: [Touch], _ tm: TapModel? = nil, swipe: (Int) -> SwipeRead) -> [[Arc]] {
-        let t = Touches(events, tm ?? base, cfg, layers)
+        let t = Touches(events, tm ?? base, cfg, layers, afterWord: afterWord)
         var arcs = [[Arc]](repeating: [], count: t.n)
         var reach = [Bool](repeating: false, count: t.n + 1)
         reach[0] = true

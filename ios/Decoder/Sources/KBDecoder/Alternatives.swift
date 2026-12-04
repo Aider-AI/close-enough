@@ -89,7 +89,10 @@ extension TouchDecoder {
                              pool: Int = 8) throws -> [Alternative]? {
         guard let taps = Self.taps(word, builder.layers) else { return nil }
         // The tap model with no typist's fit: a fit to taps at the keys' centres would make every other key unlikely.
+        let afterWord = builder.afterWord  // the word's own taps: no text before them
+        builder.afterWord = false
         let lat = builder.lattice(taps) { _ in ([], "") }
+        builder.afterWord = afterWord
         let held = [[Arc]](repeating: [], count: lat.count)
         return try rank(lat[0].filter { $0.end == taps.count && $0.kind == "word" }, at: 0, held: held, current: word,
                         before: before, session: session, top: top, pool: pool)

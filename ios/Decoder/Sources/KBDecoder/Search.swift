@@ -137,7 +137,9 @@ public final class TouchDecoder {
     public struct Message { public let who: String; public let text: String
         public init(who: String, text: String) { self.who = who; self.text = text } }
     public struct Result { public let text: String; public let held: String?; public let passes: Int
-        public let latticeMs: Double; public let ms: Double }
+        public let latticeMs: Double; public let ms: Double
+        /// The text before the word in progress (kb/decoder.py, _head), or nil.
+        public let head: String? }
 
     public let builder: LatticeBuilder, judge: Judge
     public var beam = 8, rounds = 4
@@ -397,16 +399,41 @@ public final class TouchDecoder {
     /// Where a rough decode keeps the session's last decode (kb/decoder.py, _hold).
     func holdPoint(_ live: [Touch], _ session: String) -> (Int, String, Bool)? {
         guard let kept = shown, kept.id == session, !live.contains(where: { $0.t == nil }) else { return nil }
-        let abc = builder.layers["abc"]!
-        var p = live.count
-        while p > 0, live[p - 1].type == "tap", (live[p - 1].layer ?? "abc") == "abc",
-              abc.nearest(live[p - 1].x, live[p - 1].y).allSatisfy(\.isLetter) { p -= 1 }
+        let p = runStart(live)
         let at = kept.nodes.filter { $0.0 > 0 && $0.0 <= min(p, kept.ids.count) }
         if p == live.count || at.isEmpty { return nil }
         var best = at[0]
         for nd in at where nd.0 > best.0 { best = nd }
         let now = Self.ids(live)
         return Array(kept.ids.prefix(best.0)) == Array(now.prefix(best.0)) ? best : nil
+    }
+
+    /// The first of the message's trailing letter taps: the word in progress. live.count if there is none.
+    func runStart(_ live: [Touch]) -> Int {
+        let abc = builder.layers["abc"]!
+        var p = live.count
+        while p > 0, live[p - 1].type == "tap", (live[p - 1].layer ?? "abc") == "abc",
+              abc.nearest(live[p - 1].x, live[p - 1].y).allSatisfy(\.isLetter) { p -= 1 }
+        return p
+    }
+
+    /// The text before the word in progress, as the field shows it, with the space due before that word
+    /// (kb/decoder.py, _head). nil if the message ends in no letter tap, or if a word on the best path crosses the
+    /// word's start.
+    func head(_ live: [Touch], _ best: Hyp, _ before: String) -> String? {
+        let p = runStart(live)
+        guard p < live.count else { return nil }
+        var h = best, pos = live.count
+        while pos > p, let b = h.back { (h, pos) = (b.prev, b.start) }
+        guard pos == p else { return nil }
+        guard !h.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
+        var first: (String, String)?, g = h
+        while let b = g.back {
+            if b.arc.kind == "word" { first = (b.arc.texts[0], b.form) }
+            g = b.prev
+        }
+        let gap = h.space || h.last == "punct" || h.last == "word" ? " " : ""  // as join puts a tapped word after it
+        return Rules.finish(h.text, first, before) + gap
     }
 
     func memory(_ session: String?) -> SearchMemory? {
@@ -438,6 +465,7 @@ public final class TouchDecoder {
                        swipe: (Int) -> SwipeRead) throws -> Result {
         let t0 = Date()
         freshLine = useBefore && Rules.rstrip(before, " \t").hasSuffix("\n")
+        builder.afterWord = before.last.map { $0.isLetter || $0.isNumber } ?? false
         try judge.setPrompt(Self.prompt(context, before: useBefore ? before : ""))
         let passes = judge.passes
         let lat: [[Arc]]
@@ -497,7 +525,8 @@ public final class TouchDecoder {
             h = b.prev
         }
         return Result(text: Rules.finish(best.text, first, before), held: held, passes: judge.passes - passes,
-                      latticeMs: 1000 * t1.timeIntervalSince(t0), ms: 1000 * Date().timeIntervalSince(t0))
+                      latticeMs: 1000 * t1.timeIntervalSince(t0), ms: 1000 * Date().timeIntervalSince(t0),
+                      head: head(live, best, before))
     }
 }
 

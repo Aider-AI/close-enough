@@ -317,7 +317,9 @@ if args.count == 4, args[1] == "tokens" {
 // A 7th argument ADAPTER.gguf[:SCALE] applies a LoRA adapter to the judge (scale 0.5 by default).
 struct DFile: Decodable {
     struct Ctx: Decodable { let who: String; let text: String }
-    struct Req: Decodable { let ev: [Int]; let final: Bool; let before: String; let context: [Ctx]; let text: String; let held: String?; let passes: Int; let ms: Double }
+    struct Req: Decodable { let ev: [Int]; let final: Bool; let before: String; let context: [Ctx]; let text: String; let held: String?; let passes: Int; let ms: Double
+        let head: String??  // missing in cases dumped before it existed
+    }
     struct Msg: Decodable { let touches: [Touch]; let swipes: [LCase.Sw]; let requests: [Req] }
     let messages: [Msg]
 }
@@ -332,6 +334,7 @@ if args.count == 6 || args.count == 7, args[1] == "decode" {
     let dec = TouchDecoder(builder: b, judge: judge)
     let f = try JSONDecoder().decode(DFile.self, from: Data(contentsOf: URL(fileURLWithPath: args[5])))
     var all = 0, same = 0, sameHeld = 0, samePasses = 0, finals = 0, sameFinal = 0, lastSame = 0, shown = 0
+    var heads = 0, sameHead = 0
     var mine: [Double] = [], theirs: [Double] = []
     for (k, m) in f.messages.enumerated() {
         var ok = false
@@ -349,6 +352,13 @@ if args.count == 6 || args.count == 7, args[1] == "decode" {
                 print("message \(k), final \(r.final): Python \(r.text.debugDescription.suffix(60)) | Swift \(res.text.debugDescription.suffix(60))")
             }
             if res.held == r.held { sameHeld += 1 }
+            if case .some(let want) = r.head {
+                heads += 1
+                if res.head == want { sameHead += 1 } else if shown < 6 {
+                    shown += 1
+                    print("message \(k), final \(r.final): head Python \(want.debugDescription.suffix(50)) | Swift \(res.head.debugDescription.suffix(50))")
+                }
+            }
             if res.passes == r.passes { samePasses += 1 }
             if r.final { finals += 1; if ok { sameFinal += 1 } }
             mine.append(res.ms); theirs.append(r.ms)
@@ -356,7 +366,7 @@ if args.count == 6 || args.count == 7, args[1] == "decode" {
         if ok { lastSame += 1 }
     }
     print("\(f.messages.count) messages, \(all) requests: the same text in \(same) (\(String(format: "%.1f", 100 * Double(same) / Double(all)))%); exact requests \(sameFinal) of \(finals); each message's last request \(lastSame) of \(f.messages.count)")
-    print("  the same hold in \(sameHeld), the same number of judge passes in \(samePasses)")
+    print("  the same hold in \(sameHeld), the same number of judge passes in \(samePasses), the same head in \(sameHead) of \(heads)")
     print(String(format: "  a request on the Mac: Swift p50 %.1f ms, p90 %.1f ms; Python p50 %.1f ms, p90 %.1f ms", q(mine, 0.5), q(mine, 0.9), q(theirs, 0.5), q(theirs, 0.9)))
     exit(0)
 }
