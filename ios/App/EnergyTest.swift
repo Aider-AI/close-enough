@@ -6,8 +6,8 @@ import UIKit
 /// A test from the Mac: `devicectl device process launch ... -- --energy` measures the energy of the keyboard's
 /// decoder on the phone, for a few settings of its threads and spins. It replays the logged decode requests in
 /// Documents/replay-in.jsonl (scripts/phone_replay.py dump) at the pace they were logged, as the keyboard runs them:
-/// one decode at a time on one thread, a spin from each touch-down until the next request (LocalDecoder.warm, at most
-/// 0.4 s), and a sleep at all other times. A gap of more than 2 s between two requests is cut to 2 s. Each case opens
+/// one decode at a time on one thread, and a sleep between decodes. A case can add the spin that the keyboard once
+/// had (Worker, LocalDecoder.swift): from each touch-down until the next request, at most 0.4 s. A gap of more than 2 s between two requests is cut to 2 s. Each case opens
 /// a new judge, and the process's own counters (ProcessEnergy) give its energy. The screen stays on, because iOS
 /// suspends an app whose screen locks. Lines go to Documents/energy.jsonl.
 enum EnergyTest {
@@ -29,12 +29,12 @@ enum EnergyTest {
     }
 
     static let cases = [
-        Case(name: "now: 6 threads, poll 50, spin 0.4 s", threads: 6, poll: 50, warmS: 0.4),
+        Case(name: "6 threads, poll 50, spin 0.4 s", threads: 6, poll: 50, warmS: 0.4),
         Case(name: "6 threads, poll 50, no spin", threads: 6, poll: 50, warmS: 0),
         Case(name: "6 threads, poll 0, no spin", threads: 6, poll: 0, warmS: 0),
         Case(name: "4 threads, poll 0, no spin", threads: 4, poll: 0, warmS: 0),
         Case(name: "2 threads, poll 0, no spin", threads: 2, poll: 0, warmS: 0),
-        Case(name: "now again: 6 threads, poll 50, spin 0.4 s", threads: 6, poll: 50, warmS: 0.4),
+        Case(name: "6 threads, poll 50, spin 0.4 s, again", threads: 6, poll: 50, warmS: 0.4),
     ]
 
     static func start() {
@@ -52,7 +52,7 @@ enum EnergyTest {
         if d > 0 { Thread.sleep(forTimeInterval: d) }
     }
 
-    /// As Worker.main spins (LocalDecoder.swift).
+    /// A busy loop on the clock, as the keyboard's spin was.
     private static func spin(until t: Double) {
         var x: UInt64 = 0
         while now() < t { x &+= 1 }

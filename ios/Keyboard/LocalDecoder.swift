@@ -76,13 +76,6 @@ final class LocalDecoder: @unchecked Sendable {
         return decoder
     }
 
-    /// A touch began: the decoder's own thread spins until the decode comes (at most 0.4 s), so that the chip is fast
-    /// when it starts. On the phone a judge call after 150 ms of idle time took 48 ms, against 5 ms with none.
-    func warm() {
-        guard decoder != nil else { return }
-        worker.spin(ms: 400)
-    }
-
     /// Stops the stoppable decode that was asked before this call, if it still runs. Its work is lost, and it changes
     /// nothing that later decodes read (KBDecoder, Stopped). Any thread.
     func stopExact() {
@@ -232,12 +225,12 @@ extension LocalDecoder {
 
 /// The decoder's thread: one job at a time, at QoS userInteractive, set on the thread itself.
 /// llama.cpp's thread pool is made on it and takes its QoS. On a system queue the judge ran 5 times slower.
-/// Between jobs it can spin for a while, to keep the chip's clock up (LocalDecoder.warm).
+/// Between jobs it sleeps. A spin from each touch-down until the decode (at most 0.4 s) kept the chip's clock up:
+/// it took 19 ms off the median wait, and it cost 13% of the decoder's energy (App/EnergyTest.swift, in Low Power
+/// Mode).
 final class Worker: Thread, @unchecked Sendable {
     private let cond = NSCondition()
     private var jobs: [() -> Void] = []
-    private var spinUntil: UInt64 = 0
-    private var waiting = false  // read by the spin loop without the lock, on purpose
 
     override init() {
         super.init()
@@ -250,14 +243,6 @@ final class Worker: Thread, @unchecked Sendable {
     func submit(_ job: @escaping () -> Void) {
         cond.lock()
         jobs.append(job)
-        waiting = true
-        cond.signal()
-        cond.unlock()
-    }
-
-    func spin(ms: UInt64) {
-        cond.lock()
-        spinUntil = DispatchTime.now().uptimeNanoseconds + ms * 1_000_000
         cond.signal()
         cond.unlock()
     }
@@ -266,20 +251,8 @@ final class Worker: Thread, @unchecked Sendable {
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
         while true {
             cond.lock()
-            while jobs.isEmpty {
-                if DispatchTime.now().uptimeNanoseconds < spinUntil {
-                    cond.unlock()
-                    var x: UInt64 = 0
-                    while !waiting && DispatchTime.now().uptimeNanoseconds < spinUntil { x &+= 1 }
-                    _ = x
-                    cond.lock()
-                } else {
-                    cond.wait()
-                }
-            }
+            while jobs.isEmpty { cond.wait() }
             let job = jobs.removeFirst()
-            waiting = !jobs.isEmpty
-            spinUntil = 0
             cond.unlock()
             job()
         }

@@ -522,7 +522,6 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
 
     func touchBegan(layer: String, point: [Double]) -> TouchEvent {
         stopExact()
-        LocalDecoder.shared.warm()
         pick = nil  // the touches type over the selection
         idle?.cancel()  // a finger is down, so the message is not finished: no exact decode yet
         revealTask?.cancel()  // and the word in progress stays as typed
