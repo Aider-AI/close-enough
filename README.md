@@ -22,11 +22,12 @@ later.
 Two models share the work. A small **reader** turns touches into candidate words, and a small language model,
 the **judge**, decides which sequence of candidates makes the most sensible message.
 
-![How a sloppy message is decoded: touches, candidate words, the beam search and the final text](docs/decoder.png)
+![How a sloppy message is decoded, one word at a time: touches, candidate words, the beam search and the final text](docs/decoder.webp)
 
-*An illustrated example of a short sentence. Two words are swiped and two are tapped, each with a slip (a). By
-touch alone, the best reading is "in mu wsy more" (b). The beam search keeps "on" in play while "in" leads, and "On
-my" pulls ahead once "way" arrives (c). The message comes out as "On my way now" (d).*
+*An illustrated example of a short sentence, built up one word at a time. Two words are swiped and two are tapped,
+each with a slip (a). By touch alone, the best reading is "in mu wsy more" (b). The beam search keeps "on" in play
+while "in" leads, and "On my" pulls ahead once "way" arrives (c). The message reads "In my" after two words and
+becomes "On my way" after three, and comes out as "On my way now" (d). [Still image](docs/decoder.png).*
 
 - The reader (`kb/reader.py`, about 5M parameters) is a CTC transformer trained on real swipes from FUTO's public
   swipe corpus. It knows nothing about language. For each swipe it scores the words in the lexicon that fit the
