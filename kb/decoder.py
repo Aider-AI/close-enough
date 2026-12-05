@@ -44,6 +44,8 @@ DEFAULTS = dict(
     beam_typing=None,
     lam=1.0,  # weight of the judge against the evidence
     rounds=4,  # judge passes per position at most
+    race=3,  # per end position and round, the judge scores the later tokens of up to race x beam front runners
+    race_start=None,  # per start position and round, at most this many front runners in all ends (None: no limit)
     rough_token=-3.0,  # the guessed score of each later token of a word that is still being tapped
     top_swipe=50,  # reader candidates per swipe
     swipe_scale=1.0,  # the reader's evidence is multiplied by this: below 1, the judge counts for more on swipes
@@ -820,7 +822,7 @@ class Decoder:
                         x[7] += c["rough_token"] * (len(x[3]) - 1)
                         x[10] = len(x[3])
             for rnd in range(c["rounds"]):
-                feed, ride = [], []
+                runs, ride = [], []
                 for end, xs in by_end.items():
                     xs.sort(key=lambda x: -(x[5] + lam * x[7]))  # an upper bound until every token is scored
                     for x in xs[6 * B:]:  # too far down to matter
@@ -829,9 +831,16 @@ class Decoder:
                     del xs[6 * B:]
                     lead = xs[:B]
                     if any(x[10] < len(x[3]) for x in lead):  # the best B are not settled: finish the front runners
-                        feed += [x for x in xs[: 3 * B] if x[10] < len(x[3])]
+                        runs.append([x for x in xs[: c["race"] * B] if x[10] < len(x[3])])
                     if end < n:  # a leader's own row (at the end of the message nothing follows yet)
                         ride += [x for x in lead if x[9] < len(x[3]) and x[10] == len(x[3])]
+                # With `race_start`, the front runners of all the ends share one limit per round: the best of each
+                # end first, then the second of each, and so on. One start can feed many ends at once.
+                if c["race_start"] is None:
+                    feed = [x for r in runs for x in r]
+                else:
+                    feed = [r[k] for k in range(max(map(len, runs), default=0)) for r in runs if k < len(r)]
+                    feed = feed[: c["race_start"]]
                 if not feed:
                     break
                 # Rows ride along with a race, never in a pass of their own. Many leaders lose their place in the
