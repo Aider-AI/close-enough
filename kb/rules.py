@@ -73,11 +73,13 @@ def sentence_forms(texts: tuple, costs: tuple) -> tuple[tuple, tuple]:
 def capitalize(text: str, start: bool = True) -> str:
     """Upper-case the first letter of each sentence, and of the message when `start` is true, as iOS does. The judge
     often picks a lower-case first word for a text message. A word with a capital inside (such as "iPhone") stays
-    as it is. "i" and its contractions become "I", as on iOS: the judge often keeps "i" ("So do i")."""
+    as it is, and so does a word glued to a digit ("e4", "mp3"): its letters are as typed. "i" and its contractions
+    become "I", as on iOS: the judge often keeps "i" ("So do i")."""
     def up(m):
         w = m.group(2)
         return m.group(1) + (w[0].upper() + w[1:] if w.islower() else w)
-    text = re.sub(r"(^|[.?!]\s+)([A-Za-z][A-Za-z']*)" if start else r"([.?!]\s+)([A-Za-z][A-Za-z']*)", up, text)
+    word = r"([A-Za-z][A-Za-z']*)(?![A-Za-z'0-9])"
+    text = re.sub(r"(^|[.?!]\s+)" + word if start else r"([.?!]\s+)" + word, up, text)
     return I_WORD.sub("I", text)
 
 

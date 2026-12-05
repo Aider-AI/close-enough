@@ -34,6 +34,8 @@ from .taps import DEAD, MAX_TAPS, SpellMatcher, TapMatcher, TapModel
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_JUDGE = ROOT / "models" / "judge"
 
+DIGITS = frozenset("0123456789")
+
 DEFAULTS = dict(
     beam=8,  # hypotheses kept per position
     # The beam while the user types (not `final`); None: `beam`. The exact decode at a pause and before a send keeps
@@ -89,6 +91,9 @@ DEFAULTS = dict(
     header="Text typed on a phone.\n\n",
     # A word with a caps-lock tap in it is taken as typed: no lexicon word, no shorthand.
     caps_typed=True,
+    # Letters tapped next to a digit with no break ("c4", "Nf3", "exd5", "2pm") are taken as typed: the keys that the
+    # keyboard showed, in the case typed (Touches.glued).
+    digit_typed=True,
     # A case form's cost (kb/rules.forms, log(commonest / this form) in the corpus) counts this much against the
     # form's evidence. At 0 the judge alone picks the case, and it likes caps next to caps: "HI THERE" for "hi" next
     # to a caps-lock "THERE".
@@ -119,6 +124,7 @@ class Arc:
     logf: float = 0.0  # log word frequency, for pruning
     costs: tuple = ()  # the cost of each form in `texts` (none: all 0)
     prior: float = 0.0  # added to `ev` in the search only, not in the pruning (`swipe_prior`)
+    typed: bool = False  # letters glued to a digit (Touches.glued): no capital at a sentence start
 
 
 @dataclass
@@ -192,6 +198,26 @@ class Touches:
         # None. Such a tap is that letter: never a space or a mark, and never part of a lexicon word.
         self.as_typed = [(str(e.get("typed") or "")[:1].lower() or None) if t and e["type"] != "swipe" else None
                          for e, t in zip(events, self.is_tap)]
+        # glued[i]: tap i is a letter tapped next to a digit, or next to such a letter, with no break between ("c4",
+        # "Nf3", "exd5", "2pm"). It is the key that the keyboard showed for it, in the case typed, as a letter that
+        # the user kept: a chess square or a model number is no word. The lexicon and the judge made "Nf3" "F3" and
+        # "c4" "X4", and the sentence start made "d3" "D3". A tap that may be a space, comma or period by
+        # `letter_space_min` is not glued: a space tapped low on the "b" key before "24h" stays a space.
+        self.glued = [False] * self.n
+        if c["digit_typed"]:
+            abc = get_layer("abc")
+            for d in range(self.n):
+                if not (self.sym[d] and self.skeys[d] and self.skeys[d][0][0] in DIGITS):
+                    continue
+                for step in (-1, 1):
+                    j = d + step
+                    while 0 <= j < self.n and self.is_tap[j] and events[j]["type"] == "tap" and not self.glued[j]:
+                        key, r = abc.nearest(*events[j]["pts"][0][:2]), self.reads[j]
+                        if not key.isalpha() or max(self.space_lp(j), r[","], r["."]) >= c["letter_space_min"]:
+                            break
+                        self.glued[j] = True
+                        self.as_typed[j] = self.as_typed[j] or key
+                        j += step
         # dot[i]: touches i and i + 1 are two quick space taps after a word. They type ". " (one arc covers both),
         # and never a plain space, as on iOS.
         # A tap is in one dot at most. With three quick space taps, both pairs passed (the fitted offsets can read
@@ -403,7 +429,8 @@ class Decoder:
                     # Letters taken as typed keep the case of each tap (a shift inside the word too).
                     typed = "".join(ch.upper() if shift[i + j] else ch for j, ch in enumerate(lit))
                     texts, costs = ((typed,), ()) if any(shift[i:i + k]) or any(t.as_typed[i:i + k]) else forms(lit)
-                    out.append(Arc(i + k, "word", texts, lit_ev, "lit", c["oov_logf"], costs))
+                    out.append(Arc(i + k, "word", texts, lit_ev, "lit", c["oov_logf"], costs,
+                                   typed=any(t.glued[i:i + k])))
                 joined = joined or bool(lit) or bool(words)
         if not joined and not out:  # nothing leads on from here: take the nearest keys up to the next break
             k, text, ev = 0, "", 0.0
@@ -751,7 +778,7 @@ class Decoder:
                         continue
                     sep, pen, due = self._join(h, a)
                     texts, costs = a.texts, a.costs
-                    if a.kind == "word":
+                    if a.kind == "word" and not a.typed:
                         s = h.text + sep  # the judge reads each message as the start of a text
                         if not s.strip() or (s[-1:].isspace() and starts_sentence(s)):
                             texts, costs = sentence_forms(texts, costs)

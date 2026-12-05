@@ -2,10 +2,11 @@
 with the text that kb/decoder.py gives with the llama.cpp judge, and every piece of text that the judge tokenized.
 
   uv run python scripts/dump_decode_cases.py --judge data/models/smollm2-135m-q8 data/phone/decode-cases-sends.json \
-      [--messages 60] [--glued]
+      [--messages 60] [--glued] [--digits]
 
 --glued keeps only the messages with glued text: a symbol inside a word ("x=y", "don't") or two symbols together
 ("!!"). The search reads such text in the tokenizer's own tokens, which can differ from its pieces' tokens.
+--digits keeps only the messages with a letter tap next to a digit tap ("c4", "2pm"), by the keys shown.
 
 {"tokens": {text: ids}, "prompts": {text: ids}, "messages": [{"touches", "swipes", "requests": [
     {"ev", "final", "before", "context", "text", "held", "head", "passes", "ms"}]}]}
@@ -26,9 +27,17 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from replay_typing import messages  # noqa: E402
 
 from kb.decoder import Decoder  # noqa: E402
+from kb.layout import get_layer  # noqa: E402
 
 KEEP = ("type", "pts", "layer", "shift", "typed", "t")
 GLUED = re.compile(r"\S[^\w\s]\w|[^\w\s]{2}")
+
+
+def digit_glued(r: dict) -> bool:
+    """A letter tap next to a digit tap, by the keys that the keyboard showed."""
+    keys = [get_layer(e.get("layer", "abc")).nearest(*e["pts"][0][:2]) if e["type"] == "tap" else " "
+            for e in r["events"] if not e.get("deleted")]
+    return any((a.isalpha() and b.isdigit()) or (a.isdigit() and b.isalpha()) for a, b in zip(keys, keys[1:]))
 
 
 def main():
@@ -38,6 +47,7 @@ def main():
     ap.add_argument("--messages", type=int, default=60)
     ap.add_argument("--seed", type=int, default=2)
     ap.add_argument("--glued", action="store_true", help="only messages with glued text")
+    ap.add_argument("--digits", action="store_true", help="only messages with a letter tap next to a digit tap")
     a = ap.parse_args()
     if "sends" not in a.out.name:
         sys.exit("the cases come from the user's typing: the name must contain 'sends'")
@@ -52,7 +62,8 @@ def main():
         return ids
 
     J.tokens = tokens
-    msgs = [m for m in messages([]) if not a.glued or any(GLUED.search(r["text"]) for r in m)]
+    msgs = [m for m in messages([]) if (not a.glued or any(GLUED.search(r["text"]) for r in m))
+            and (not a.digits or any(digit_glued(r) for r in m))]
     random.Random(a.seed).shuffle(msgs)
     out = []
     for k, m in enumerate(msgs[: a.messages]):

@@ -59,8 +59,9 @@ enum Rules {
     }
 
     static let iWord = try! NSRegularExpression(pattern: "(?<![\\w'’./@#:-])i(?=(?:['’](?:m|ll|ve|d))?(?![\\w'’/@-]|\\.\\w))")
-    static let firstWord = try! NSRegularExpression(pattern: "(^|[.?!]\\s+)([A-Za-z][A-Za-z']*)")
-    static let laterWord = try! NSRegularExpression(pattern: "([.?!]\\s+)([A-Za-z][A-Za-z']*)")
+    // A word glued to a digit ("e4", "mp3") keeps its letters as typed (kb/rules.py, capitalize).
+    static let firstWord = try! NSRegularExpression(pattern: "(^|[.?!]\\s+)([A-Za-z][A-Za-z']*)(?![A-Za-z'0-9])")
+    static let laterWord = try! NSRegularExpression(pattern: "([.?!]\\s+)([A-Za-z][A-Za-z']*)(?![A-Za-z'0-9])")
     static let spaces = try! NSRegularExpression(pattern: "\\s+")
     static let iForms: Set<String> = ["i", "i'm", "i'll", "i've", "i'd"]
 
@@ -297,7 +298,7 @@ public final class TouchDecoder {
                     }
                     let (sep, pen, due) = join(h, a)
                     var (texts, costs) = (a.texts, a.costs)
-                    if a.kind == "word" {
+                    if a.kind == "word" && !a.typed {
                         let s = h.text + sep
                         if s.allSatisfy(\.isWhitespace) || ((s.last?.isWhitespace ?? false) && Rules.startsSentence(s)) {
                             (texts, costs) = Rules.sentenceForms(texts, costs)

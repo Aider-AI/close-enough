@@ -29,6 +29,7 @@ public struct Settings {
     public var driftTau = 6.0, driftShrink = 2.0
     public var slideMax = 1.3, slide = log(0.3), dotMs = 1000.0
     public var capsTyped = true
+    public var digitTyped = true  // letters next to a digit are taken as typed (kb/decoder.py, Touches.glued)
     public var litPrune: Double? = -1000.0
     public var swipePrior = 0.0
     public init() {}
@@ -44,6 +45,7 @@ public struct Arc {
     public var logf = 0.0
     public var costs: [Double] = []
     public var prior = 0.0
+    public var typed = false  // letters glued to a digit (Touches.glued): no capital at a sentence start
 }
 
 /// A word's case forms and their costs (kb/rules.py, forms and shifted; the table of kb/case_forms.tsv.gz).
@@ -95,7 +97,8 @@ struct Touches {
     let events: [Touch], n: Int, cfg: Settings
     var keptWord: [String?], slid: [Bool], isTap: [Bool], sym: [Bool]
     var reads: [TapModel.Read?], skeys: [[(key: String, lp: Double)]]
-    var asTyped: [String?], dot: [Bool] = [], taken = Set<Int>()
+    var asTyped: [String?], glued: [Bool] = [], dot: [Bool] = [], taken = Set<Int>()
+    static let digits = Set("0123456789".map(String.init))
     let plain: TapModel, layers: [String: Layer]
 
     static func length(_ pts: [[Double]]) -> Double {
@@ -132,6 +135,25 @@ struct Touches {
         for (i, e) in events.enumerated() {
             let t = (e.typed ?? "").prefix(1).lowercased()
             asTyped.append(isTap[i] && !e.isSwipe && !t.isEmpty ? t : nil)
+        }
+        // A letter tapped next to a digit, or next to such a letter, with no break between ("c4", "Nf3", "2pm"), is
+        // the key that the keyboard showed, in the case typed. A tap that may be a space, comma or period by
+        // letterSpaceMin is not glued (Touches.glued in kb/decoder.py).
+        glued = Array(repeating: false, count: n)
+        if cfg.digitTyped, let abc = layers["abc"] {
+            for d in 0..<n where sym[d] && Self.digits.contains(skeys[d].first?.key ?? "") {
+                for step in [-1, 1] {
+                    var j = d + step
+                    while j >= 0 && j < n && isTap[j] && events[j].type == "tap" && !glued[j] {
+                        let key = abc.nearest(events[j].x, events[j].y), r = reads[j]!
+                        if key.isEmpty || !key.allSatisfy(\.isLetter)
+                            || max(spaceLp(j), r.comma, r.period) >= cfg.letterSpaceMin { break }
+                        glued[j] = true
+                        if asTyped[j] == nil { asTyped[j] = key }
+                        j += step
+                    }
+                }
+            }
         }
         // A tap is in one dot at most: with three quick space taps, two dots that share a tap left no path to the
         // message's end (kb/decoder.py). The word can be in the field before the message (`afterWord`).
@@ -365,7 +387,8 @@ public final class LatticeBuilder {
                     let typed = String(l.enumerated().map { (shift[i + $0] ?? "").isEmpty ? $1 : Character($1.uppercased()) })
                     let own = (i..<i + k).contains { !(shift[$0] ?? "").isEmpty || t.asTyped[$0] != nil }
                     let (texts, costs) = own ? ([typed], []) : cases.forms(l)
-                    out.append(Arc(end: i + k, kind: "word", texts: texts, ev: litEv, src: "lit", logf: cfg.oovLogf, costs: costs))
+                    out.append(Arc(end: i + k, kind: "word", texts: texts, ev: litEv, src: "lit", logf: cfg.oovLogf, costs: costs,
+                                   typed: (i..<i + k).contains { t.glued[$0] }))
                 }
                 joined = joined || !(lit ?? "").isEmpty || !words.isEmpty
             }
