@@ -29,7 +29,7 @@ public struct Settings {
     public var driftTau = 6.0, driftShrink = 2.0
     public var slideMax = 1.3, slide = log(0.3), dotMs = 1000.0
     public var capsTyped = true
-    public var digitTyped = true  // letters next to a digit are taken as typed (kb/decoder.py, Touches.glued)
+    public var digitTyped = true  // letters right before a digit are taken as typed (kb/decoder.py, Touches.glued)
     public var litPrune: Double? = -1000.0
     public var swipePrior = 0.0
     public init() {}
@@ -136,22 +136,20 @@ struct Touches {
             let t = (e.typed ?? "").prefix(1).lowercased()
             asTyped.append(isTap[i] && !e.isSwipe && !t.isEmpty ? t : nil)
         }
-        // A letter tapped next to a digit, or next to such a letter, with no break between ("c4", "Nf3", "2pm"), is
-        // the key that the keyboard showed, in the case typed. A tap that may be a space, comma or period by
-        // letterSpaceMin is not glued (Touches.glued in kb/decoder.py).
+        // A letter tapped right before a digit, or before such a letter, with no break between ("c4", "Nf3", "mp3"),
+        // is the key that the keyboard showed, in the case typed. A tap that may be a space, comma or period by
+        // letterSpaceMin is not glued, and letters after a digit stay free (Touches.glued in kb/decoder.py).
         glued = Array(repeating: false, count: n)
         if cfg.digitTyped, let abc = layers["abc"] {
             for d in 0..<n where sym[d] && Self.digits.contains(skeys[d].first?.key ?? "") {
-                for step in [-1, 1] {
-                    var j = d + step
-                    while j >= 0 && j < n && isTap[j] && events[j].type == "tap" && !glued[j] {
-                        let key = abc.nearest(events[j].x, events[j].y), r = reads[j]!
-                        if key.isEmpty || !key.allSatisfy(\.isLetter)
-                            || max(spaceLp(j), r.comma, r.period) >= cfg.letterSpaceMin { break }
-                        glued[j] = true
-                        if asTyped[j] == nil { asTyped[j] = key }
-                        j += step
-                    }
+                var j = d - 1
+                while j >= 0 && isTap[j] && events[j].type == "tap" && !glued[j] {
+                    let key = abc.nearest(events[j].x, events[j].y), r = reads[j]!
+                    if key.isEmpty || !key.allSatisfy(\.isLetter)
+                        || max(spaceLp(j), r.comma, r.period) >= cfg.letterSpaceMin { break }
+                    glued[j] = true
+                    if asTyped[j] == nil { asTyped[j] = key }
+                    j -= 1
                 }
             }
         }

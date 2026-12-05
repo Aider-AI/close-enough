@@ -217,8 +217,8 @@ cases = [
     ("a lone ? near the !", Hand().at("123", "?", dx=0.6), "?", "Great work"),
     ("a ! near the ?", Hand().tap("who is it").at("123", "!", dx=-0.6), "Who is it!"),
     ("a ! near the ? after a word", Hand().tap("really").at("123", "!", dx=-0.6), "Really!"),
-    # Letters tapped next to a digit are the keys that the strip showed, in the case typed (`digit_typed`): a chess
-    # move, a model number or a unit is no word. Before this rule, "Nf3" came out "F3", "exd5" "Ex5", and "d4" at a
+    # Letters tapped right before a digit are the keys that the strip showed, in the case typed (`digit_typed`): a
+    # chess move or a model number is no word. Before this rule, "Nf3" came out "F3", "exd5" "Ex5", and "d4" at a
     # sentence start "D4".
     ("chess, two pawn moves", Hand().text("e4 e5"), "e4 e5"),
     ("chess, knights", Hand().text("Nf3 Nc6"), "Nf3 Nc6"),
@@ -227,14 +227,16 @@ cases = [
     ("chess, numbered moves", Hand().text("1. e4 e5 2. Nf3"), "1. e4 e5 2. Nf3"),
     ("chess, a square after a sentence", Hand().text("d4"), "d4", "Your move. "),
     ("a model number", Hand().text("my mp3 player"), "My mp3 player"),
-    ("a time", Hand().text("at 2pm"), "At 2pm"),
+    ("letters between digits", Hand().text("N5f3"), "N5f3"),
+    # Letters after a digit stay free: the lexicon fixes a slip in an ordinal.
+    ("a slip after a digit", Hand().text("the 1").tap("sr").text(" one"), "The 1st one"),
     ("caps lock next to a digit", Hand().tap("the ").tap("ps", shift="lock").tap("5", layer="123"), "The PS5"),
     # The typist's taps land left, so the fitted read of a tap right of the "c" is "v". The strip showed "c".
     ("the key shown, not the fitted read", Hand().tap("typing something here ", dx=-0.3).at("abc", "c", dx=0.45)
      .tap("4", layer="123"), "Typing something here c4"),
     # A space tapped low on the "b" key, just above the space bar, can still be a space before a number.
-    ("a low space before a number", Hand().tap("why").at("abc", "b", dy=0.45).tap("24", layer="123").tap("h"),
-     "Why 24h"),
+    ("a low space before a number", Hand().tap("why").at("abc", "b", dy=0.45).tap("24", layer="123")
+     .tap("?", layer="123"), "Why 24?"),
     # A missing space (`split_min`): two tapped words with no space touch between them.
     ("a missing space", Hand().tap("labelsshould be"), "Labels should be"),
     ("a missing space in a sentence", Hand().tap("put it onthe table"), "Put it on the table"),

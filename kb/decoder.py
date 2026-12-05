@@ -91,8 +91,8 @@ DEFAULTS = dict(
     header="Text typed on a phone.\n\n",
     # A word with a caps-lock tap in it is taken as typed: no lexicon word, no shorthand.
     caps_typed=True,
-    # Letters tapped next to a digit with no break ("c4", "Nf3", "exd5", "2pm") are taken as typed: the keys that the
-    # keyboard showed, in the case typed (Touches.glued).
+    # Letters tapped right before a digit with no break ("c4", "Nf3", "exd5", "mp3") are taken as typed: the keys
+    # that the keyboard showed, in the case typed (Touches.glued).
     digit_typed=True,
     # A case form's cost (kb/rules.forms, log(commonest / this form) in the corpus) counts this much against the
     # form's evidence. At 0 the judge alone picks the case, and it likes caps next to caps: "HI THERE" for "hi" next
@@ -198,26 +198,26 @@ class Touches:
         # None. Such a tap is that letter: never a space or a mark, and never part of a lexicon word.
         self.as_typed = [(str(e.get("typed") or "")[:1].lower() or None) if t and e["type"] != "swipe" else None
                          for e, t in zip(events, self.is_tap)]
-        # glued[i]: tap i is a letter tapped next to a digit, or next to such a letter, with no break between ("c4",
-        # "Nf3", "exd5", "2pm"). It is the key that the keyboard showed for it, in the case typed, as a letter that
-        # the user kept: a chess square or a model number is no word. The lexicon and the judge made "Nf3" "F3" and
-        # "c4" "X4", and the sentence start made "d3" "D3". A tap that may be a space, comma or period by
-        # `letter_space_min` is not glued: a space tapped low on the "b" key before "24h" stays a space.
+        # glued[i]: tap i is a letter tapped right before a digit, or before such a letter, with no break between
+        # ("c4", "Nf3", "exd5", "mp3"). It is the key that the keyboard showed for it, in the case typed, as a letter
+        # that the user kept: a chess square or a model number is no word. The lexicon and the judge made "Nf3" "F3"
+        # and "c4" "X4", and the sentence start made "d3" "D3". A tap that may be a space, comma or period by
+        # `letter_space_min` is not glued: a space tapped low on the "b" key before "24" stays a space.
+        # Letters after a digit stay free: the lexicon fixes a sloppy "1sr" to "1st", and the judge writes "2D".
         self.glued = [False] * self.n
         if c["digit_typed"]:
             abc = get_layer("abc")
             for d in range(self.n):
                 if not (self.sym[d] and self.skeys[d] and self.skeys[d][0][0] in DIGITS):
                     continue
-                for step in (-1, 1):
-                    j = d + step
-                    while 0 <= j < self.n and self.is_tap[j] and events[j]["type"] == "tap" and not self.glued[j]:
-                        key, r = abc.nearest(*events[j]["pts"][0][:2]), self.reads[j]
-                        if not key.isalpha() or max(self.space_lp(j), r[","], r["."]) >= c["letter_space_min"]:
-                            break
-                        self.glued[j] = True
-                        self.as_typed[j] = self.as_typed[j] or key
-                        j += step
+                j = d - 1
+                while j >= 0 and self.is_tap[j] and events[j]["type"] == "tap" and not self.glued[j]:
+                    key, r = abc.nearest(*events[j]["pts"][0][:2]), self.reads[j]
+                    if not key.isalpha() or max(self.space_lp(j), r[","], r["."]) >= c["letter_space_min"]:
+                        break
+                    self.glued[j] = True
+                    self.as_typed[j] = self.as_typed[j] or key
+                    j -= 1
         # dot[i]: touches i and i + 1 are two quick space taps after a word. They type ". " (one arc covers both),
         # and never a plain space, as on iOS.
         # A tap is in one dot at most. With three quick space taps, both pairs passed (the fitted offsets can read
