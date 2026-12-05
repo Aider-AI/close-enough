@@ -26,8 +26,9 @@ the **judge**, decides which sequence of candidates makes the most sensible mess
 
 *An illustrated example of a short sentence, built up one word at a time. Two words are swiped and two are tapped,
 each with a slip (a). By touch alone, the best reading is "in mu wsy more" (b). The beam search keeps "on" in play
-while "in" leads, and "On my" pulls ahead once "way" arrives (c). The message reads "In my" after two words and
-becomes "On my way" after three, and comes out as "On my way now" (d). [Still image](docs/decoder.png).*
+while "In" leads, and "On my" pulls ahead once "way" arrives (c). The filled path is the best text so far, and the
+message shows it (d): "In my" after two words, "On my way" after three, and finally "On my way now".
+[Still image](docs/decoder.png).*
 
 - The reader (`kb/reader.py`, about 5M parameters) is a CTC transformer trained on real swipes from FUTO's public
   swipe corpus. It knows nothing about language. For each swipe it scores the words in the lexicon that fit the
