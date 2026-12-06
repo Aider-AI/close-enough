@@ -172,6 +172,7 @@ cases = [
     ("the end of a word, then more words", Hand().tap("ld is round"), "ld is round", "the wor"),
     ("the end of a contraction", Hand().tap("nt know"), "n't know", "we do"),
     ("a new word after a word, no space tapped", Hand().tap("go now"), " go now", "I will"),
+    ("a new word after a word that no longer word starts with", Hand().tap("now"), " now", "they did it themselves"),
     ("a space tapped after a word", Hand().tap(" go now"), " go now", "I will"),
     ("typed after a sentence", Hand().tap("and "), "And", "Hi. "),
     ("typed after a closing quote", Hand().tap("and "), "And", 'He said "hi." '),

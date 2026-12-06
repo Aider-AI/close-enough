@@ -109,6 +109,8 @@ class TapMatcher:
         ids = np.flatnonzero(view > NEG / 2)
         val = view[ids]
         view[ids] = NEG
+        if not len(ids):  # no node left: a word that the field holds may have no longer word
+            return ids, val
         keep = val >= val.max() - WIDTH
         ids, val = ids[keep], val[keep]
         if len(ids) > MAX_NODES:
@@ -184,7 +186,7 @@ class TapMatcher:
                     parts.append((c2, o_val[p1][p2] + L[k - 1][self.letter[c2]] + L[k][self.letter[c1][p2]] + np.float32(LOG_SWAP)))
             older = (ids, val)
             ids, val = self._omit(*self._merge(parts, limit), limit)
-            if float(val.max()) < DEAD:
+            if not len(val) or float(val.max()) < DEAD:
                 break
             found = self._collect(ids, val, top, freq_weight)
             if found:
