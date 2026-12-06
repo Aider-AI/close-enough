@@ -64,6 +64,11 @@ extension TouchDecoder {
             _ = try decode(live, context: [], session: session, final: true, before: before) { read(live[$0]) }
         }
         guard let (_, best, lat) = exact.last(where: { $0.key == key }) else { return nil }
+        // A message typed onto the field's word (frag): its path starts from that word, and `rank` does not. The
+        // keyboard then asks by the word's spelling.
+        var root = best
+        while let b = root.back { root = b.prev }
+        guard root.text.isEmpty else { return nil }
         let ws = Self.words(best)
         guard ws.count == n, k < n, ws[k].w != nil, let a = ws[k].a, let b = ws[k].b else { return nil }
         // A space arc does not go into a hypothesis's path (search, add), so the path's spaces come from the lattice.
@@ -89,10 +94,10 @@ extension TouchDecoder {
                              pool: Int = 8) throws -> [Alternative]? {
         guard let taps = Self.taps(word, builder.layers) else { return nil }
         // The tap model with no typist's fit: a fit to taps at the keys' centres would make every other key unlikely.
-        let afterWord = builder.afterWord  // the word's own taps: no text before them
-        builder.afterWord = false
+        let (afterWord, frag) = (builder.afterWord, builder.frag)  // the word's own taps: no text before them
+        (builder.afterWord, builder.frag) = (false, "")
         let lat = builder.lattice(taps) { _ in ([], "") }
-        builder.afterWord = afterWord
+        (builder.afterWord, builder.frag) = (afterWord, frag)
         let held = [[Arc]](repeating: [], count: lat.count)
         return try rank(lat[0].filter { $0.end == taps.count && $0.kind == "word" }, at: 0, held: held, current: word,
                         before: before, session: session, top: top, pool: pool)
@@ -132,6 +137,7 @@ extension TouchDecoder {
         }
         guard !cands.isEmpty else { return [] }
         freshLine = useBefore && Rules.rstrip(before, " \t").hasSuffix("\n")
+        (frag, fragPiece) = ("", "")  // the candidates follow `before` as a whole
         try judge.setPrompt(Self.prompt([], before: useBefore ? before : ""))
         var L = held
         L[a] = cands

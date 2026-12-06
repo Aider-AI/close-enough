@@ -30,6 +30,7 @@ public struct Settings {
     public var slideMax = 1.3, slide = log(0.3), dotMs = 1000.0
     public var capsTyped = true
     public var digitTyped = true  // letters right before a digit are taken as typed (kb/decoder.py, Touches.glued)
+    public var wordEnd = true  // the first taps may end the field's word before the message (kb/decoder.py, word_end)
     public var litPrune: Double? = -1000.0
     public var swipePrior = 0.0
     public init() {}
@@ -46,6 +47,7 @@ public struct Arc {
     public var costs: [Double] = []
     public var prior = 0.0
     public var typed = false  // letters glued to a digit (Touches.glued): no capital at a sentence start
+    public var cont = false  // the rest of the field's word before the message (LatticeBuilder.frag): no space
 }
 
 /// A word's case forms and their costs (kb/rules.py, forms and shifted; the table of kb/case_forms.tsv.gz).
@@ -205,9 +207,12 @@ public final class LatticeBuilder {
     public var cfg: Settings
     /// The field's text before the message ends in a letter or a digit: two quick spaces at its start type ". ".
     public var afterWord = false
+    /// The word that the field's text ends in, which the message's first taps may end (kb/decoder.py, Decoder.frag).
+    public var frag = ""
     public let base: TapModel  // the tap model with no typist's offsets
     let index: [String: Int]
     var runs: [Int: (L: [[Float]], run: TapMatcher.Run)] = [:], spellRuns: [Int: (L: [[Float]], run: TapMatcher.Run)] = [:]
+    var contRun: (frag: String, L: [[Float]], run: TapMatcher.Run)?  // the race of `contArcs`, from the word's node
     static let attach = Set(".,?!;:)]}"), glue = Set("'")
 
     public init(lex: Lexicon, layers: [String: Layer], cases: CaseTable, cfg: Settings = Settings(),
@@ -228,7 +233,12 @@ public final class LatticeBuilder {
         for i in 0..<t.n where reach[i] {
             var out: [Arc] = []
             if events[i].isSwipe { swipeArcs(t, i, &out, swipe) }
-            if t.isTap[i] { tapArcs(t, i, &out) } else if !events[i].isSwipe { symbolArcs(t, i, &out) }
+            if t.isTap[i] {
+                tapArcs(t, i, &out)
+                if i == 0 && !frag.isEmpty { contArcs(t, &out) }
+            } else if !events[i].isSwipe {
+                symbolArcs(t, i, &out)
+            }
             if !t.taken.isEmpty {  // a dot's two taps are the dot's alone
                 out = out.filter { a in a.src == "dot" || !t.taken.contains { i <= $0 && $0 < a.end } }
             }
@@ -404,6 +414,81 @@ public final class LatticeBuilder {
         }
     }
 
+    /// The message's first taps may end the word that the field holds before the cursor (`frag`; kb/decoder.py,
+    /// _cont_arcs). Each lexicon word that starts with that word and fits the taps gives an arc of its rest, and so do
+    /// the tapped letters as typed. Such an arc joins the word with no space (`cont`).
+    func contArcs(_ t: Touches, _ out: inout [Arc]) {
+        let n = t.n, shift = t.events.map(\.shift)
+        var T = 1
+        while T < n && t.isTap[T] && T < TapMatcher.maxTaps { T += 1 }
+        var used = T, clear = 0
+        for k in 0..<T where t.reads[k]!.space > log(0.5) {
+            clear += 1
+            if clear == 2 { used = k; break }
+        }
+        let Ls = (0..<used).map { t.reads[$0]!.L }
+        var found: [[TapMatcher.Word]] = []
+        if let node = matcher.node(frag) {
+            var run: TapMatcher.Run
+            if var kept = contRun, kept.frag == frag, kept.L.count <= Ls.count, zip(kept.L, Ls).allSatisfy({ $0 == $1 }) {
+                for L in Ls[kept.L.count...] { matcher.extend(&kept.run, L, top: cfg.topTap) }
+                run = kept.run
+            } else {
+                run = matcher.start(at: node)
+                for L in Ls { matcher.extend(&run, L, top: cfg.topTap) }
+            }
+            contRun = (frag, Ls, run)
+            found = run.found
+        }
+        var lit: String? = "", litEv = 0.0, asis = false
+        for k in 1...T {
+            let j = k - 1
+            let key = t.asTyped[j] ?? t.reads[j]!.key
+            if let l = lit, key.allSatisfy(\.isLetter), !key.isEmpty {
+                lit = l + key; litEv += t.reads[j]!.keyLp
+            } else {
+                lit = nil; litEv = 0
+            }
+            asis = asis || t.asTyped[j] != nil || (cfg.capsTyped && shift[j] == "lock")
+            let endsClean = t.boundary(k)
+            var words = asis || k > found.count ? [] : found[k - 1].map { (w: $0.text, ev: Double($0.ev)) }
+            if !endsClean {  // a missing space: only words that fit well, if allowed at all
+                if let ok = cfg.splitMin { words = Array(words.filter { $0.ev >= ok }.prefix(3)) } else { words = [] }
+            }
+            for (w, ev) in words {
+                let (texts, costs) = restForms(w, shift[0])
+                if !texts.isEmpty {
+                    out.append(Arc(end: k, kind: "word", texts: texts, ev: ev, src: "tap", logf: lex.logf[index[w]!],
+                                   costs: costs, cont: true))
+                }
+            }
+            if endsClean, let l = lit, !l.isEmpty, !words.contains(where: { $0.w == (frag + l).lowercased() }) {
+                let typed = String(l.enumerated().map { (shift[$0] ?? "").isEmpty ? $1 : Character($1.uppercased()) })
+                out.append(Arc(end: k, kind: "word", texts: [typed], ev: litEv, src: "lit", logf: cfg.oovLogf,
+                               typed: (0..<k).contains { t.glued[$0] }, cont: true))
+            }
+        }
+    }
+
+    /// The forms of lexicon word `w` after `frag`, and their costs (kb/decoder.py, _rest_forms): the rests of the forms
+    /// that write the fragment as the field has it, else the rest of the commonest form. The fragment's case costs
+    /// nothing. A shift on the first tap works on the rest.
+    func restForms(_ w: String, _ shift: String?) -> ([String], [Double]) {
+        let F = frag, m = F.unicodeScalars.count
+        guard w.unicodeScalars.count > m, w.hasPrefix(F.lowercased()) else { return ([], []) }
+        func rest(_ x: String) -> String { String(String.UnicodeScalarView(x.unicodeScalars.dropFirst(m))) }
+        let (texts, costs) = cases.forms(w)
+        var order: [String] = [], best: [String: Double] = [:]
+        for (i, x) in texts.enumerated() where String(String.UnicodeScalarView(x.unicodeScalars.prefix(m))) == F {
+            let r = rest(x), c = i < costs.count ? costs[i] : 0
+            if let old = best[r] { best[r] = min(old, c) } else { best[r] = c; order.append(r) }
+        }
+        if order.isEmpty { order = [rest(texts[0])]; best = [order[0]: 0] }
+        let lo = best.values.min()!
+        let items = order.enumerated().sorted { best[$0.element]! != best[$1.element]! ? best[$0.element]! < best[$1.element]! : $0.offset < $1.offset }
+        return cases.shifted((items.map(\.element), items.map { best[$0.element]! - lo }), shift)
+    }
+
     /// Can some clean word end of the run from touch i take a spell arc? A skeleton's fit of k taps is at most the sum
     /// over its taps of the best letter score (the vowel letter's included) or of a tap that meant nothing, whichever
     /// is more: each step adds one of those or less. Where that bound is not `spellGap` above the best word's fit, the
@@ -445,7 +530,7 @@ public final class LatticeBuilder {
     func cost(_ a: Arc, _ s: Int, _ i: Int, _ lit: Double) -> (Double, Int) {
         if a.kind == "space" || a.src == "dot" { return (a.ev, 1) }
         if a.kind == "word" {
-            let gap = (a.src != "swipe" && s == 0 && i > 0) ? cfg.nospace : 0
+            let gap = (a.src != "swipe" && !a.cont && s == 0 && (i > 0 || !frag.isEmpty)) ? cfg.nospace : 0
             return (a.ev + gap + cfg.unigram * a.logf + (a.src == "lit" ? lit : 0), a.src == "swipe" ? 1 : 0)
         }
         return (a.ev, 0)

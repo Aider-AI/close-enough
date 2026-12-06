@@ -1,4 +1,4 @@
-"""Four keyboard rules in the decoder (kb/decoder.py), as iOS has them, the keys of the "#+=" layer, and taps
+"""Five keyboard rules in the decoder (kb/decoder.py), as iOS has them, the keys of the "#+=" layer, and taps
 that the decoder got wrong in real phone typing.
 
 - Two quick space taps after a word or a number type ". " (`dot_ms`), also when the word is in the field before the
@@ -6,6 +6,8 @@ that the decoder got wrong in real phone typing.
 - The shift key: an event's "shift" is "once" (capitalize the word that the touch begins) or "lock" (upper-case it).
 - The message's first word gets a capital only when the text before it (`before`) ends a sentence.
 - "i" and its contractions become "I".
+- Letter taps right after a word in the field may end that word (`word_end`). A new word there starts the decode's
+  text with a space.
 - A space tapped in 123 is a space ("1 and", not "1. And"). Letters among symbols keep every letter ("x=y"). Two
   words tapped with no space between them come apart ("labelsshould"); one long word stays whole.
 
@@ -163,7 +165,14 @@ cases = [
                                                                                        shift="lock"), "The LPR"),
     # The text before the message in the field (`before`): its first word gets a capital only at a sentence start.
     ("typed after a comma", Hand().tap("and "), "and", "Hi, "),
-    ("typed in a word's middle", Hand().tap("and "), "and", "Hi"),
+    # Letter taps right after a word in the field: the keyboard writes them onto that word with no space. They may end
+    # it (`word_end`). A new word after it gets its space in the decode's text, as the keyboard has none of its own.
+    ("typed right after a word", Hand().tap("and "), " and", "Hi"),
+    ("the end of a word in the field", Hand().tap("ld"), "ld", "hello wor"),
+    ("the end of a word, then more words", Hand().tap("ld is round"), "ld is round", "the wor"),
+    ("the end of a contraction", Hand().tap("nt know"), "n't know", "we do"),
+    ("a new word after a word, no space tapped", Hand().tap("go now"), " go now", "I will"),
+    ("a space tapped after a word", Hand().tap(" go now"), " go now", "I will"),
     ("typed after a sentence", Hand().tap("and "), "And", "Hi. "),
     ("typed after a closing quote", Hand().tap("and "), "And", 'He said "hi." '),
     ("typed after a new line", Hand().tap("and "), "And", "Hi,\n"),
@@ -300,14 +309,16 @@ for text, start, want in text_cases:
 # word ends. None when the message ends in no letter tap.
 head_cases = [
     ("a word in progress", Hand().tap("hello wor"), "Hello "),
+    ("the first word, after a word in the field", Hand().tap("ld"), "", "hello wor"),
+    ("a word after the end of the field's word", Hand().tap("ld is"), "ld ", "hello wor"),
     ("the first word in progress", Hand().tap("wor"), ""),
     ("a word after two quick spaces", Hand().tap("hi  th"), "Hi. "),
     ("a word after a comma", Hand().tap("hi,th"), "Hi, "),
     ("no word in progress", Hand().tap("hello "), None),
 ]
-for name, hand, want in head_cases:
+for name, hand, want, *before in head_cases:
     for final in (False, True):
-        got = dec.decode(hand.events, [], False, final=final)["head"]
+        got = dec.decode(hand.events, [], False, final=final, before=before[0] if before else "")["head"]
         bad += got != want
         print(f"{'ok  ' if got == want else 'FAIL'} head, {name}, final {final}: {got!r}" + ("" if got == want else f" (want {want!r})"))
 

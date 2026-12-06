@@ -52,6 +52,28 @@ enum Rules {
         return String(t)
     }
 
+    /// The word that the field's text ends in, when the text ends in a letter (kb/decoder.py, fragment): its letters
+    /// and apostrophes, from the last other character. "" if the text ends in no letter, if a digit comes right before
+    /// the word, or if the word is longer than a word's taps can be. Letters and digits as Python's isalpha and isdigit.
+    static func fragment(_ before: String) -> String {
+        func letter(_ u: Unicode.Scalar) -> Bool {
+            switch u.properties.generalCategory {
+            case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter: return true
+            default: return false
+            }
+        }
+        let u = Array(before.unicodeScalars)
+        var k = u.count
+        while k > 0 && (letter(u[k - 1]) || u[k - 1] == "'") { k -= 1 }
+        var w = Array(u[k...])
+        while w.first == "'" { w.removeFirst() }
+        guard let last = w.last, letter(last), w.count <= TapMatcher.maxTaps else { return "" }
+        if k > 0, let t = u[k - 1].properties.numericType, t == .decimal || t == .digit { return "" }
+        var out = String.UnicodeScalarView()
+        out.append(contentsOf: w)
+        return String(out)
+    }
+
     /// Whether a message typed after `before` starts a sentence.
     static func startsSentence(_ before: String) -> Bool {
         let b = rstrip(rstrip(before, " \t"), "\"')]”’")
@@ -128,9 +150,10 @@ struct MemoKey: Hashable { let node: Int; let text: String }
 
 /// The memory of one typing session (kb/decoder.py, _session).
 final class SearchMemory {
-    let id: String, epoch: Int
+    let id: String, epoch: Int, frag: String  // frag: TouchDecoder.fragPiece, which every text starts from
     var refs: [Int: Int] = [:], intern: [MemoKey: Int] = [:], lp: [MemoKey: Double] = [:], rows: [Int: Int] = [:]
-    init(id: String, epoch: Int) { self.id = id; self.epoch = epoch }
+    var fragLm = 0.0  // the judge's score of `frag`
+    init(id: String, epoch: Int, frag: String = "") { self.id = id; self.epoch = epoch; self.frag = frag }
 }
 
 /// The reader + judge decoder (kb/decoder.py, Decoder): the lattice, then a beam search with the judge.
@@ -150,6 +173,9 @@ public final class TouchDecoder {
     /// keyboard sets it for an exact decode at a pause, which a new touch makes stale. This saves battery.
     public var stop: (() -> Bool)?
     var freshLine = false
+    /// The word that the field's text ends in, which the message's first taps may end (kb/decoder.py, Decoder.frag),
+    /// and that word as the judge reads it, with the space before it if the field has one.
+    var frag = "", fragPiece = ""
     var sess: SearchMemory?
     var fit = LatticeBuilder.Session(), fitID: String?
     var shown: (id: String, ids: [String], nodes: [(Int, String, Bool)])?
@@ -177,6 +203,7 @@ public final class TouchDecoder {
 
     func join(_ h: Hyp, _ a: Arc) -> (String, Double, Bool) {
         if a.kind == "word" {
+            if a.cont { return ("", 0, false) }  // the rest of the field's word
             if a.src == "swipe" || h.text.isEmpty { return (!h.text.isEmpty || !freshLine ? " " : "", 0, a.src == "swipe") }
             if h.space || h.last == "punct" { return (" ", 0, false) }
             if h.last == "word" { return (" ", builder.cfg.nospace, false) }
@@ -245,7 +272,20 @@ public final class TouchDecoder {
             }
         }
 
-        add(0, Hyp("", false, "", 0, 0, 0, row: 0))
+        var root = Hyp("", false, "", 0, 0, 0, row: 0)
+        if !frag.isEmpty {  // every text starts with the word that the field holds before the cursor (wordEnd)
+            var row = mem.rows[0] ?? -1, lm = mem.fragLm
+            if row < 0 {
+                let toks = J.tokens(fragPiece)
+                let (rows, later) = try J.feed(parents: [0], seqs: [toks])
+                row = rows[0]
+                lm = Double(J.nextLogp(rows: [0], toks: [toks[0]])[0]) + later[0].reduce(0.0) { $0 + Double($1) }
+                mem.refs[row] = mem.refs[row] ?? 0  // the root holds it from `add` on
+                mem.fragLm = lm
+            }
+            root = Hyp(frag, false, "word", 0, lm, lam * lm, row: row, run: Run(text: fragPiece, base: 0, baseLm: 0))
+        }
+        add(0, root)
         for i in 0...n {
             if let stop, stop() {  // the rows that the hypotheses still to come hold go back to the pool
                 for j in i...n { for h in pending[j] { drop(h) } }
@@ -427,21 +467,36 @@ public final class TouchDecoder {
         var h = best, pos = live.count
         while pos > p, let b = h.back { (h, pos) = (b.prev, b.start) }
         guard pos == p else { return nil }
-        guard !h.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
+        // The first word: as typed, also when it may end the field's word.
+        guard !h.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, frag.isEmpty || h.back != nil || h.space
+        else { return "" }
         var first: (String, String)?, g = h
         while let b = g.back {
             if b.arc.kind == "word" { first = (b.arc.texts[0], b.form) }
             g = b.prev
         }
         let gap = h.space || h.last == "punct" || h.last == "word" ? " " : ""  // as join puts a tapped word after it
-        return Rules.finish(h.text, first, before) + gap
+        let text = finishText(h.text, first, before)
+        return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? gap : text + gap
+    }
+
+    /// Rules.finish, with the field's word (`frag`) taken off the front (kb/decoder.py, _finish). A new word after that
+    /// word keeps its space: the keyboard writes letter taps onto the field's text with none of its own.
+    func finishText(_ text: String, _ first: (String, String)?, _ before: String) -> String {
+        guard !frag.isEmpty else { return Rules.finish(text, first, before) }
+        var u = String.UnicodeScalarView()
+        u.append(contentsOf: text.unicodeScalars.dropFirst(frag.unicodeScalars.count))
+        let rest = String(u)
+        let body = rest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : Rules.finish(rest, first, before)
+        return (rest.unicodeScalars.first?.properties.isWhitespace == true && !body.isEmpty ? " " : "") + body
     }
 
     func memory(_ session: String?) -> SearchMemory? {
         guard let session else { return nil }
-        if sess == nil || sess!.id != session || sess!.epoch != judge.epoch || sess!.intern.count > 300_000 {
+        if sess == nil || sess!.id != session || sess!.epoch != judge.epoch || sess!.frag != fragPiece
+            || sess!.intern.count > 300_000 {
             forget()
-            sess = SearchMemory(id: session, epoch: judge.epoch)
+            sess = SearchMemory(id: session, epoch: judge.epoch, frag: fragPiece)
         }
         return sess
     }
@@ -465,9 +520,18 @@ public final class TouchDecoder {
     public func decode(_ live: [Touch], context: [Message], session: String?, final: Bool = true, before: String = "",
                        swipe: (Int) -> SwipeRead) throws -> Result {
         let t0 = Date()
-        freshLine = useBefore && Rules.rstrip(before, " \t").hasSuffix("\n")
+        frag = builder.cfg.wordEnd && !live.isEmpty ? Rules.fragment(before) : ""
+        var c = String.UnicodeScalarView()
+        c.append(contentsOf: before.unicodeScalars.dropLast(frag.unicodeScalars.count))
+        let cut = String(c)  // the text before the message, without that word
+        let use = useBefore ? cut : ""
+        freshLine = useBefore && Rules.rstrip(use, " \t").hasSuffix("\n")
         builder.afterWord = before.last.map { $0.isLetter || $0.isNumber } ?? false
-        try judge.setPrompt(Self.prompt(context, before: useBefore ? before : ""))
+        builder.frag = frag
+        let glued = freshLine || (!use.trimmingCharacters(in: CharacterSet(charactersIn: " \t")).isEmpty
+                                  && use.unicodeScalars.last?.properties.isWhitespace != true)  // "(word" has no space
+        fragPiece = frag.isEmpty || glued ? frag : " " + frag
+        try judge.setPrompt(Self.prompt(context, before: use))
         let passes = judge.passes
         let lat: [[Arc]]
         // The fit of the tap model is kept only when the decode ends: a stopped decode changes nothing.
@@ -497,11 +561,11 @@ public final class TouchDecoder {
             (best, held) = try run(memory(session))
         } catch is JudgeFull {
             // The judge pool is full. Start the session's memory over, and keep the session.
-            try emptyPool(context, before)
+            try emptyPool(context, cut)
             do {
                 (best, held) = try run(memory(session))
             } catch is JudgeFull {  // one decode alone fills the pool: decode with no memory
-                try emptyPool(context, before)
+                try emptyPool(context, cut)
                 (best, held) = try run(nil)
             }
         }
@@ -525,7 +589,7 @@ public final class TouchDecoder {
             if b.arc.kind == "word" { first = (b.arc.texts[0], b.form) }
             h = b.prev
         }
-        return Result(text: Rules.finish(best.text, first, before), held: held, passes: judge.passes - passes,
+        return Result(text: finishText(best.text, first, before), held: held, passes: judge.passes - passes,
                       latticeMs: 1000 * t1.timeIntervalSince(t0), ms: 1000 * Date().timeIntervalSince(t0),
                       head: head(live, best, before))
     }

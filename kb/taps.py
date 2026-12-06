@@ -17,7 +17,7 @@ from functools import lru_cache
 import numpy as np
 
 from .layout import get_layer
-from .lexicon import VOWELS, Lexicon, get_lexicon, get_skeleton_lexicon
+from .lexicon import VOWELS, Lexicon, get_lexicon, get_skeleton_lexicon, letters
 
 LOG_SPURIOUS = math.log(0.007)  # a tap that meant nothing
 LOG_OMIT = math.log(0.003)  # a letter left out, per place and letter
@@ -124,33 +124,52 @@ class TapMatcher:
             return ids, val
         return self._merge([(ids, val), (kids, val[pos] + np.float32(LOG_OMIT))], limit)
 
-    def words(self, L: np.ndarray, top: int = 20, freq_weight: float = 0.3, spaces=None) -> dict[int, list[tuple[str, float]]]:
+    def node(self, prefix: str) -> int | None:
+        """The trie node that spells the letters of `prefix`, or None if no word starts with them."""
+        n = 0
+        for c in letters(prefix):
+            first, count = int(self.first[n]), int(self.count[n])
+            kids = self.letter[first:first + count]
+            k = int(np.searchsorted(kids, c))  # a node's children are in letter order
+            if k == count or kids[k] != c:
+                return None
+            n = first + k
+        return n
+
+    def words(self, L: np.ndarray, top: int = 20, freq_weight: float = 0.3, spaces=None,
+              start: str = "") -> dict[int, list[tuple[str, float]]]:
         """L: (T, 27) letter log-probabilities of the taps of a run, from the place a word may start.
         Returns {k: [(word, evidence)]}: the words that best fit the first k taps, for each k that has any.
-        `spaces` marks the taps that are clearly spaces: a word may hold one by accident, not two."""
+        `spaces` marks the taps that are clearly spaces: a word may hold one by accident, not two.
+        With `start`, the words begin with its letters and the taps spell the rest: the end of a word that the
+        field already holds. Its letters cost nothing."""
         T = min(len(L), MAX_TAPS)
         if spaces is not None:
             clear = np.flatnonzero(spaces[:T])
             if len(clear) >= 2:
                 T = int(clear[1])
+        node = self.node(start) if start else 0
+        if node is None:
+            return {}
         L = L[:T].astype(np.float32)
-        key = (L.tobytes(), top, freq_weight)  # typing adds taps at the end: earlier words come up again unchanged
+        key = (L.tobytes(), top, freq_weight, node)  # typing adds taps at the end: earlier words come up again unchanged
         hit = self.cache.get(key)
         if hit is not None:
             return hit
         if len(self.cache) > 5000:
             self.cache.clear()
-        out = self.cache[key] = self._words(L, top, freq_weight)
+        out = self.cache[key] = self._words(L, top, freq_weight, node)
         return out
 
-    def _words(self, L: np.ndarray, top: int, freq_weight: float) -> dict[int, list[tuple[str, float]]]:
+    def _words(self, L: np.ndarray, top: int, freq_weight: float, node: int = 0) -> dict[int, list[tuple[str, float]]]:
         T = len(L)
-        root = (np.zeros(1, dtype=np.int64), np.zeros(1, dtype=np.float32))
+        root = (np.array([node], dtype=np.int64), np.zeros(1, dtype=np.float32))
         deep = self.depth_end  # deep[d]: the number of nodes of depth <= d
-        older, (ids, val) = None, self._omit(*root, int(deep[1]))  # the state one tap back, and now (no tap used)
+        d0 = int(self.lex.depth[node])
+        older, (ids, val) = None, self._omit(*root, int(deep[min(d0 + 1, len(deep) - 1)]))  # one tap back, and now
         out = {}
         for k in range(T):
-            limit = int(deep[min(2 * k + 3, len(deep) - 1)])  # k+1 taps, each with at most one left-out letter
+            limit = int(deep[min(d0 + 2 * k + 3, len(deep) - 1)])  # k+1 taps, each with at most one left-out letter
             kids, pos = self._children(ids)
             parts = [(kids, val[pos] + L[k][self.letter[kids]])]  # tap k is the child's letter
             if k:

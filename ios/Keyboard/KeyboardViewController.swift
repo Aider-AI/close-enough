@@ -95,8 +95,9 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     private var beforeEnd: Character?  // the last character before the message
     /// The space the keyboard puts between the text before and the message. A swipe or a tapped space after a
     /// word gets one, and so do taps after ".", ",", "!", "?", ";" or ":". Letter taps right after a letter or a
-    /// digit get none: they continue the word, as on iOS. With a space before every message after a word, a word
-    /// typed as two messages would split in two.
+    /// digit get none: they may continue the word, as on iOS. With a space before every message after a word, a word
+    /// typed as two messages would split in two. Where the decoder reads such taps as a new word, its text starts with
+    /// the space.
     private var sep: String {
         guard let c = beforeEnd, !c.isWhitespace, let first = liveEvents.first else { return "" }
         if isSpace(first) && startsWithDot { return "" }  // two quick spaces after the word before: ". "
@@ -807,6 +808,9 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         // A message of space taps only puts its space in at once, as iOS does: the user may be splitting two words.
         // A space that waits for a letter is lost at a cursor move or a dismissal.
         if text.isEmpty { return live.allSatisfy(isSpace) ? sep : "" }
+        // After a word in the field, the decode starts with a space when its first word is a new word, not the end of
+        // that word (the decoder's word_end). The keyboard's own space for a space tap or a swipe makes it one too many.
+        if !sep.isEmpty && text.hasPrefix(" ") { text.removeFirst() }
         return sep + text
     }
 

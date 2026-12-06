@@ -28,6 +28,7 @@ public final class TapMatcher {
         var ids: [Int32], val: [Float]
         var olderIds: [Int32]? = nil, olderVal: [Float] = []
         var lastL: [Float] = []
+        var depth0 = 0  // the depth of the node the race starts from (`start(at:)`)
         public private(set) var taps = 0
         public private(set) var over = false  // no word fits any more: later taps find nothing
         /// found[k]: the best words that use the first k + 1 taps (empty if none).
@@ -114,6 +115,29 @@ public final class TapMatcher {
         return Run(ids: ids, val: val)
     }
 
+    /// The trie node that spells the letters a-z of `prefix` (kb/taps.py, TapMatcher.node), and its depth. nil if no
+    /// word starts with them.
+    public func node(_ prefix: String) -> (id: Int32, depth: Int)? {
+        var n: Int32 = 0, d = 0
+        for u in prefix.lowercased().unicodeScalars where u.value >= 97 && u.value <= 122 {
+            let c = UInt8(u.value - 96), f = first[Int(n)], e = f + count[Int(n)]
+            var k = f
+            while k < e && letter[Int(k)] != c { k += 1 }
+            guard k < e else { return nil }
+            n = k
+            d += 1
+        }
+        return (n, d)
+    }
+
+    /// The race from a node: the taps spell the rest of a word that starts with the node's letters, which cost nothing.
+    public func start(at node: (id: Int32, depth: Int)) -> Run {
+        let (ids, val) = omit([node.id], [0], limit: lex.depthEnd[min(node.depth + 1, lex.depthEnd.count - 1)])
+        var run = Run(ids: ids, val: val)
+        run.depth0 = node.depth
+        return run
+    }
+
     /// One more tap. `L`: 27 log-probabilities, one per letter (index 0 is not used).
     public func extend(_ run: inout Run, _ L27: [Float], top: Int = 16, freqWeight: Double = 0.3) {
         guard !run.over, run.taps < Self.maxTaps else { return run.end() }
@@ -123,7 +147,7 @@ public final class TapMatcher {
             L.append(m + log(Self.vowels.map { exp(L27[$0] - m) }.reduce(0, +)))
         }
         let k = run.taps
-        let limit = lex.depthEnd[min(2 * k + 3, lex.depthEnd.count - 1)]
+        let limit = lex.depthEnd[min(run.depth0 + 2 * k + 3, lex.depthEnd.count - 1)]
         let (ids, val) = (run.ids, run.val)
         L.withUnsafeBufferPointer { L in
             for p in ids.indices {
