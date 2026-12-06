@@ -239,7 +239,7 @@ class Touches:
                     self.as_typed[j] = self.as_typed[j] or key
                     j -= 1
         # dot[i]: touches i and i + 1 are two quick space taps after a word. They type ". " (one arc covers both),
-        # and never a plain space, as on iOS.
+        # as on iOS.
         # A tap is in one dot at most. With three quick space taps, both pairs passed (the fitted offsets can read
         # the first space as a letter, which ends a word). The pairs share a tap, so no path reached the message's
         # end: the search ran with no pruning, on 5,600 judge tokens, and gave an empty text.
@@ -250,7 +250,11 @@ class Touches:
             after = (not self.dot[i - 1] and self.word_end(i - 1)) if i > 0 else after_word
             self.dot.append(after and self.clear_space(i) and self.clear_space(i + 1)
                             and events[i + 1]["pts"][0][2] - events[i]["pts"][0][2] <= c["dot_ms"])
-        self.taken = {i + d for i in range(self.n) if self.dot[i] for d in (0, 1)}
+        # A dot whose two taps landed on the space bar is the dot's alone (`taken`). Where a tap landed on a letter
+        # key and only the hand's fitted offsets read it as a space, the dot is one reading among the others: the
+        # tap may be that letter. The "n", "b" and "v" keys sit just above the bar: a word that ended in one lost it.
+        self.sure_dot = [d and self.on_space(i) and self.on_space(i + 1) for i, d in enumerate(self.dot)]
+        self.taken = {i + d for i in range(self.n) if self.sure_dot[i] for d in (0, 1)}
 
     def lone(self, j: int) -> bool:
         """Tap j is a letter tap alone among symbols: no letter tap next to it, and a symbol tap. A clear space tap
@@ -285,6 +289,11 @@ class Touches:
 
     def clear_space(self, j: int) -> bool:
         return 0 <= j < self.n and self.space_lp(j) > math.log(0.5)
+
+    def on_space(self, j: int) -> bool:
+        """Touch j landed on the space bar: the key that the keyboard showed under it."""
+        e = self.events[j]
+        return get_layer(e.get("layer", "abc")).nearest(*e["pts"][0][:2]) == " "
 
     def word_end(self, j: int) -> bool:
         """Touch j can end a word: a swipe, or a tap on a letter or a digit."""
@@ -349,7 +358,7 @@ class Decoder:
                     self._cont_arcs(t, out)
             elif e["type"] != "swipe":
                 self._symbol_arcs(t, i, out)
-            if t.taken:  # a dot's two taps are the dot's alone: no word may take one as an extra tap
+            if t.taken:  # a sure dot's two taps are the dot's alone: no word may take one as an extra tap
                 out[:] = [a for a in out if a.src == "dot" or not any(i <= j < a.end for j in t.taken)]
             for a in out:
                 reach[a.end] = True
@@ -401,10 +410,11 @@ class Decoder:
         r = reads[i]
         if t.as_typed[i]:
             pass  # a letter kept as typed: no space or mark
-        elif t.dot[i]:
-            out.append(Arc(i + 2, "punct", (".",), r[" "] + t.space_lp(i + 1), "dot"))
-        elif r[" "] >= t.gap_min(i):
-            out.append(Arc(i + 1, "space", ("",), r[" "], "tap"))
+        else:
+            if t.dot[i]:
+                out.append(Arc(i + 2, "punct", (".",), r[" "] + t.space_lp(i + 1), "dot"))
+            if not t.sure_dot[i] and r[" "] >= t.gap_min(i):
+                out.append(Arc(i + 1, "space", ("",), r[" "], "tap"))
         for p in "" if t.as_typed[i] else ",.":
             if r[p] >= t.gap_min(i):
                 out.append(Arc(i + 1, "punct", (p,), r[p], "tap"))

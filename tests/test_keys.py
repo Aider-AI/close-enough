@@ -2,7 +2,8 @@
 that the decoder got wrong in real phone typing.
 
 - Two quick space taps after a word or a number type ". " (`dot_ms`), also when the word is in the field before the
-  message. A slow second tap, or two spaces after a comma, stay a space.
+  message. A slow second tap, or two spaces after a comma, stay a space. A tap that landed on a letter key may
+  still be that letter.
 - The shift key: an event's "shift" is "once" (capitalize the word that the touch begins) or "lock" (upper-case it).
 - The message's first word gets a capital only when the text before it (`before`) ends a sentence.
 - "i" and its contractions become "I".
@@ -117,6 +118,19 @@ def quick_spaces(live: list[dict], ms: float) -> bool:
     return False
 
 
+def high(text: str) -> Hand:
+    """Taps by a hand that hits each letter 0.35 key pitch high; spaces at the bar's centre. The letter after "_"
+    lands 0.45 low: the key under it is its letter, but the hand's fitted offsets read it as the space bar."""
+    h, low = Hand(), False
+    for k in text:
+        if k == "_":
+            low = True
+            continue
+        h.at("abc", k, dy=0.0 if k == " " else 0.45 if low else -0.35)
+        low = False
+    return h
+
+
 dec = Decoder(judge=ROOT / sys.argv[1] if len(sys.argv) > 1 else PHONE_JUDGE)
 print(f"judge: {dec.judge.name}")
 cases = [
@@ -126,6 +140,8 @@ cases = [
     ("a slow second space", Hand().tap("hi").tap(" ").tap(" ", gap=1500).tap("there"), "Hi there"),
     ("two spaces after a comma", Hand().tap("hi,").tap("  ").tap("there"), "Hi, there"),
     ("two quick spaces after a swipe", Hand().swipe("hello").tap("  ").swipe("there"), "Hello. There"),
+    # A letter tap that only the fitted offsets read as a space may still be its letter: the period is one reading.
+    ("a letter read as a space, then a quick space", high("we sat i_n the park"), "We sat in the park"),
     # The word can be in the field before the message: a cursor move or an edit ends a message. The keyboard puts
     # no space of its own before the period.
     ("two quick spaces after a word in the field", Hand().tap("  ").tap("then"), ". Then", "it is done"),

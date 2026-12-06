@@ -99,7 +99,7 @@ struct Touches {
     let events: [Touch], n: Int, cfg: Settings
     var keptWord: [String?], slid: [Bool], isTap: [Bool], sym: [Bool]
     var reads: [TapModel.Read?], skeys: [[(key: String, lp: Double)]]
-    var asTyped: [String?], glued: [Bool] = [], dot: [Bool] = [], taken = Set<Int>()
+    var asTyped: [String?], glued: [Bool] = [], dot: [Bool] = [], sureDot: [Bool] = [], taken = Set<Int>()
     static let digits = Set("0123456789".map(String.init))
     let plain: TapModel, layers: [String: Layer]
 
@@ -162,7 +162,16 @@ struct Touches {
             dot.append(after && clearSpace(i) && clearSpace(i + 1)
                 && events[i + 1].pts[0][2] - events[i].pts[0][2] <= cfg.dotMs)
         }
-        for i in 0..<n where dot[i] { taken.insert(i); taken.insert(i + 1) }
+        // Only a dot whose two taps landed on the space bar is the dot's alone. Where the fitted offsets alone read a
+        // letter key as a space, the tap may still be that letter (kb/decoder.py, Touches.sure_dot).
+        sureDot = (0..<n).map { dot[$0] && onSpace($0) && onSpace($0 + 1) }
+        for i in 0..<n where sureDot[i] { taken.insert(i); taken.insert(i + 1) }
+    }
+
+    /// Touch j landed on the space bar: the key that the keyboard showed under it.
+    func onSpace(_ j: Int) -> Bool {
+        let e = events[j]
+        return layers[e.la]!.nearest(e.x, e.y) == " "
     }
 
     /// A letter tap alone among symbols; a clear space tap next to it is no letter (Touches.lone in kb/decoder.py).
@@ -239,7 +248,7 @@ public final class LatticeBuilder {
             } else if !events[i].isSwipe {
                 symbolArcs(t, i, &out)
             }
-            if !t.taken.isEmpty {  // a dot's two taps are the dot's alone
+            if !t.taken.isEmpty {  // a sure dot's two taps are the dot's alone
                 out = out.filter { a in a.src == "dot" || !t.taken.contains { i <= $0 && $0 < a.end } }
             }
             for a in out { reach[a.end] = true }
@@ -329,12 +338,13 @@ public final class LatticeBuilder {
     func tapArcs(_ t: Touches, _ i: Int, _ out: inout [Arc]) {
         let n = t.n, r = t.reads[i]!
         let shift = t.events.map(\.shift)
-        if t.asTyped[i] != nil {
-            // a letter kept as typed: no space or mark
-        } else if t.dot[i] {
-            out.append(Arc(end: i + 2, kind: "punct", texts: ["."], ev: r.space + t.spaceLp(i + 1), src: "dot"))
-        } else if r.space >= t.gapMin(i) {
-            out.append(Arc(end: i + 1, kind: "space", texts: [""], ev: r.space, src: "tap"))
+        if t.asTyped[i] == nil {  // a letter kept as typed has no space or mark
+            if t.dot[i] {
+                out.append(Arc(end: i + 2, kind: "punct", texts: ["."], ev: r.space + t.spaceLp(i + 1), src: "dot"))
+            }
+            if !t.sureDot[i] && r.space >= t.gapMin(i) {
+                out.append(Arc(end: i + 1, kind: "space", texts: [""], ev: r.space, src: "tap"))
+            }
         }
         if t.asTyped[i] == nil {
             for (p, lp) in [(",", r.comma), (".", r.period)] where lp >= t.gapMin(i) {
