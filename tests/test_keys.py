@@ -142,6 +142,8 @@ cases = [
     ("two quick spaces after a swipe", Hand().swipe("hello").tap("  ").swipe("there"), "Hello. There"),
     # A letter tap that only the fitted offsets read as a space may still be its letter: the period is one reading.
     ("a letter read as a space, then a quick space", high("we sat i_n the park"), "We sat in the park"),
+    # Such a tap is its letter or half of the period, never a plain space: a missed space keeps its period.
+    ("a letter read as a space, then a quick space at the end", high("we are done_n "), "We are done."),
     # The word can be in the field before the message: a cursor move or an edit ends a message. The keyboard puts
     # no space of its own before the period.
     ("two quick spaces after a word in the field", Hand().tap("  ").tap("then"), ". Then", "it is done"),

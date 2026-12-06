@@ -100,6 +100,7 @@ struct Touches {
     var keptWord: [String?], slid: [Bool], isTap: [Bool], sym: [Bool]
     var reads: [TapModel.Read?], skeys: [[(key: String, lp: Double)]]
     var asTyped: [String?], glued: [Bool] = [], dot: [Bool] = [], sureDot: [Bool] = [], taken = Set<Int>()
+    var dotLetters = Set<Int>()  // the taps of a dot that is not sure, off the bar: a letter or the period, no space
     static let digits = Set("0123456789".map(String.init))
     let plain: TapModel, layers: [String: Layer]
 
@@ -166,6 +167,9 @@ struct Touches {
         // letter key as a space, the tap may still be that letter (kb/decoder.py, Touches.sure_dot).
         sureDot = (0..<n).map { dot[$0] && onSpace($0) && onSpace($0 + 1) }
         for i in 0..<n where sureDot[i] { taken.insert(i); taken.insert(i + 1) }
+        for i in 0..<n where dot[i] && !sureDot[i] {
+            for j in [i, i + 1] where !onSpace(j) { dotLetters.insert(j) }
+        }
     }
 
     /// Touch j landed on the space bar: the key that the keyboard showed under it.
@@ -342,7 +346,7 @@ public final class LatticeBuilder {
             if t.dot[i] {
                 out.append(Arc(end: i + 2, kind: "punct", texts: ["."], ev: r.space + t.spaceLp(i + 1), src: "dot"))
             }
-            if !t.sureDot[i] && r.space >= t.gapMin(i) {
+            if !t.sureDot[i] && !t.dotLetters.contains(i) && r.space >= t.gapMin(i) {
                 out.append(Arc(end: i + 1, kind: "space", texts: [""], ev: r.space, src: "tap"))
             }
         }

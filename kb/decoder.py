@@ -255,6 +255,10 @@ class Touches:
         # tap may be that letter. The "n", "b" and "v" keys sit just above the bar: a word that ended in one lost it.
         self.sure_dot = [d and self.on_space(i) and self.on_space(i + 1) for i, d in enumerate(self.dot)]
         self.taken = {i + d for i in range(self.n) if self.sure_dot[i] for d in (0, 1)}
+        # A tap of such a dot that landed off the bar is its letter or half of the period, never a plain space. The
+        # judge scores a period but not a space, so "space, space" would beat the period that a missed space meant.
+        self.dot_letters = {i + d for i in range(self.n) if self.dot[i] and not self.sure_dot[i] for d in (0, 1)
+                            if not self.on_space(i + d)}
 
     def lone(self, j: int) -> bool:
         """Tap j is a letter tap alone among symbols: no letter tap next to it, and a symbol tap. A clear space tap
@@ -413,7 +417,7 @@ class Decoder:
         else:
             if t.dot[i]:
                 out.append(Arc(i + 2, "punct", (".",), r[" "] + t.space_lp(i + 1), "dot"))
-            if not t.sure_dot[i] and r[" "] >= t.gap_min(i):
+            if not t.sure_dot[i] and i not in t.dot_letters and r[" "] >= t.gap_min(i):
                 out.append(Arc(i + 1, "space", ("",), r[" "], "tap"))
         for p in "" if t.as_typed[i] else ",.":
             if r[p] >= t.gap_min(i):
