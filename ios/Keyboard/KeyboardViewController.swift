@@ -464,6 +464,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         landed?.cancel()
+        caseTask?.cancel()  // the field may be another's when the keyboard comes back
         #if KB_DEV
         shownNow = false
         #endif
@@ -1000,7 +1001,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
             let p = self.textDocumentProxy
             let before = p.documentContextBeforeInput ?? "", after = p.documentContextAfterInput ?? ""
             func still() -> Bool {
-                !Task.isCancelled && self.shownNow && self.down.isEmpty && m == self.message && sq == self.seq
+                !Task.isCancelled && self.down.isEmpty && m == self.message && sq == self.seq
                     && self.holdTask == nil && (p.selectedText ?? "").isEmpty
                     && p.documentContextBeforeInput ?? "" == before && p.documentContextAfterInput ?? "" == after
             }
