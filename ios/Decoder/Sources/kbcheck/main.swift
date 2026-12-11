@@ -320,6 +320,7 @@ struct DFile: Decodable {
     struct Req: Decodable { let ev: [Int]; let final: Bool; let before: String; let context: [Ctx]; let text: String; let held: String?; let passes: Int; let ms: Double
         let head: String??  // missing in cases dumped before it existed
         let after: String?, deleted: String?, back: Int?  // an edit's (Edits.swift); missing in older cases
+        let fix: String?  // "" for no change
     }
     struct Msg: Decodable { let touches: [Touch]; let swipes: [LCase.Sw]; let requests: [Req] }
     let messages: [Msg]
@@ -335,7 +336,7 @@ if args.count == 6 || args.count == 7, args[1] == "decode" {
     let dec = TouchDecoder(builder: b, judge: judge)
     let f = try JSONDecoder().decode(DFile.self, from: Data(contentsOf: URL(fileURLWithPath: args[5])))
     var all = 0, same = 0, sameHeld = 0, samePasses = 0, finals = 0, sameFinal = 0, lastSame = 0, shown = 0
-    var heads = 0, sameHead = 0
+    var heads = 0, sameHead = 0, fixes = 0, sameFix = 0, fixed = 0
     var mine: [Double] = [], theirs: [Double] = []
     for (k, m) in f.messages.enumerated() {
         var ok = false
@@ -362,10 +363,21 @@ if args.count == 6 || args.count == 7, args[1] == "decode" {
             }
             if res.passes == r.passes { samePasses += 1 }
             if r.final { finals += 1; if ok { sameFinal += 1 } }
+            if let want = r.fix, let back = res.back {
+                let field = Edits.str(Array(r.before.unicodeScalars).dropLast(back)) + res.text
+                let got = Edits.fixCase(before: field, after: r.after ?? "", was: r.before, cases: b.cases)?.new ?? ""
+                fixes += 1
+                if got == want { sameFix += 1 } else if shown < 6 {
+                    shown += 1
+                    print("message \(k): fix Python \(want.debugDescription) | Swift \(got.debugDescription)")
+                }
+                if !want.isEmpty { fixed += 1 }
+            }
             mine.append(res.ms); theirs.append(r.ms)
         }
         if ok { lastSame += 1 }
     }
+    if fixes > 0 { print("  the same case after the cursor in \(sameFix) of \(fixes) edit requests (\(fixed) with a change)") }
     print("\(f.messages.count) messages, \(all) requests: the same text in \(same) (\(String(format: "%.1f", 100 * Double(same) / Double(all)))%); exact requests \(sameFinal) of \(finals); each message's last request \(lastSame) of \(f.messages.count)")
     print("  the same hold in \(sameHeld), the same number of judge passes in \(samePasses), the same head in \(sameHead) of \(heads)")
     print(String(format: "  a request on the Mac: Swift p50 %.1f ms, p90 %.1f ms; Python p50 %.1f ms, p90 %.1f ms", q(mine, 0.5), q(mine, 0.9), q(theirs, 0.5), q(theirs, 0.9)))

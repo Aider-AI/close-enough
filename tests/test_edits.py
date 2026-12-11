@@ -65,6 +65,10 @@ check("fix_case, mid-sentence", fix_case("we went", " Home today"), "home")
 check("fix_case, a name stays", fix_case("we saw", " Sierra"), None)
 check("fix_case, sentence start", fix_case("we went. ", "home"), "Home")
 check("fix_case, I stays", fix_case("so", " I said"), None)
+check("fix_case, a period made an apostrophe", fix_case("we think it's", " Not bad", was="we think it."), "not")
+check("fix_case, a deleted period", fix_case("we think it", " Not bad", was="we think it."), "not")
+check("fix_case, a word put in mid-sentence", fix_case("I love big ", "New York", was="I love "), None)
+check("fix_case, a period put in", fix_case("we are.", " back now", was="we are"), "Back")
 
 # The decoder.
 dec = Decoder(judge=PHONE_JUDGE)

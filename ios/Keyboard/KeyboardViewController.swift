@@ -128,6 +128,11 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     // The deletions at the cursor outside any message since the last message or cursor move, in the field's order, and
     // the field before the cursor after the last of them. A message that starts with the field so is right after them.
     private var deletedHere = "", deletedAt = ""
+    // The case of the word after the cursor (Edits.fixCase), when an edit or a run of deletions goes quiet. An edit
+    // that turns "it." into "it's" leaves "Not" after it, and a deleted period too. `caseWas` is the text before the
+    // cursor before the run of deletions.
+    private var caseWas = "", caseTask: Task<Void, Never>?
+    static let caseQuietMs = 400
     private var prevMsg: String?
     private var prevEnd = Date.distantPast
     static let afterMax = 500
@@ -534,6 +539,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
 
     func touchBegan(layer: String, point: [Double]) -> TouchEvent {
         stopExact()
+        caseTask?.cancel()
         pick = nil  // the touches type over the selection
         idle?.cancel()  // a finger is down, so the message is not finished: no exact decode yet
         revealTask?.cancel()  // and the word in progress stays as typed
@@ -971,11 +977,47 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         #if KB_DEV
         editDeleted = gone + editDeleted
         #endif
-        if !Self.sameEnd(b, deletedAt) { deletedHere = "" }  // the cursor moved since the last deletion
+        if !Self.sameEnd(b, deletedAt) {  // the cursor moved since the last deletion: a new run
+            deletedHere = ""
+            caseWas = selected.isEmpty ? b : b + selected
+        }
         deletedHere = gone + deletedHere
         deletedAt = selected.isEmpty ? String(b.dropLast()) : b
         textDocumentProxy.deleteBackward()
         noteEdit()
+        scheduleCaseFix(was: caseWas)
+    }
+
+    /// Once the field is quiet, the word after the cursor in the case that its place calls for (Edits.fixCase). An
+    /// edit's message ends first, as the word changes after it. The word changes only if the field, the message and
+    /// the touches are as they were, and only after spaces: the proxy counts a move in characters.
+    private func scheduleCaseFix(was: String) {
+        caseTask?.cancel()
+        let m = message, sq = seq
+        caseTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(KeyboardViewController.caseQuietMs))
+            guard let self, !Task.isCancelled else { return }
+            let p = self.textDocumentProxy
+            let before = p.documentContextBeforeInput ?? "", after = p.documentContextAfterInput ?? ""
+            func still() -> Bool {
+                !Task.isCancelled && self.shownNow && self.down.isEmpty && m == self.message && sq == self.seq
+                    && self.holdTask == nil && (p.selectedText ?? "").isEmpty
+                    && p.documentContextBeforeInput ?? "" == before && p.documentContextAfterInput ?? "" == after
+            }
+            guard still(), !after.isEmpty,
+                  let fix = try? await LocalDecoder.shared.fixCase(before: before, after: after, was: was), still(),
+                  after.prefix(fix.lead).allSatisfy({ $0 == " " }) else { return }
+            if !self.liveEvents.isEmpty {
+                guard self.shown == self.target() else { return }
+                self.endMessage("case")
+            }
+            let n = fix.lead + fix.old.count
+            p.adjustTextPosition(byCharacterOffset: n)
+            for _ in fix.old { p.deleteBackward() }
+            p.insertText(fix.new)
+            p.adjustTextPosition(byCharacterOffset: -n)
+            self.noteEdit()
+        }
     }
 
     /// Whether two texts before the cursor end alike: the proxy can give only the end of a long text, and how much of
@@ -1685,6 +1727,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
                 self.model = out.model ?? ""
                 for (e, w) in zip(live.filter { $0.type == "swipe" }, out.swipes ?? []) { e.word = w }
                 self.apply(self.target())
+                if fin && self.edit && s == self.seq { self.scheduleCaseFix(was: self.before + self.window) }
                 self.note = nil
                 self.render()
             }

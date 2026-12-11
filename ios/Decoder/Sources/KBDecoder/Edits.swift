@@ -101,4 +101,28 @@ public enum Edits {
         if !cur.isEmpty { found.append(String(cur)) }
         return found.count == 1 ? found[0] : nil
     }
+
+    static let afterWord = try! NSRegularExpression(pattern: "^\\s*([A-Za-z][a-z'’]*)(?![\\w])")
+
+    /// A new case for the first word of `after` (kb/edits.py, fix_case): `lead` characters after the cursor, `old`
+    /// becomes `new`. After a sentence end, a lower-case word gets a capital. In mid-sentence, a word with a capital
+    /// first letter, and no other capital, gets its lower case when English text writes it so most often. "I" and its
+    /// forms stay. Only if the edit changed whether the cursor is at a sentence's start: `was` is the text before the
+    /// cursor before the edit.
+    public static func fixCase(before: String, after: String, was: String?, cases: CaseTable)
+        -> (lead: Int, old: String, new: String)? {
+        let ns = after as NSString
+        guard let m = afterWord.firstMatch(in: after, range: NSRange(location: 0, length: ns.length)),
+              !before.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        if let was, Rules.startsSentence(was) == Rules.startsSentence(before) { return nil }
+        let w = ns.substring(with: m.range(at: 1)), lead = ns.substring(to: m.range(at: 1).location).count
+        if Rules.iForms.contains(w.lowercased().replacingOccurrences(of: "’", with: "'")) { return nil }
+        if Rules.startsSentence(before) {
+            return w.first!.isLowercase ? (lead, w, CaseTable.cap(w)) : nil
+        }
+        if w.first!.isUppercase && w.count > 1, cases.forms(w.lowercased()).0.first == w.lowercased() {
+            return (lead, w, w.lowercased())
+        }
+        return nil
+    }
 }

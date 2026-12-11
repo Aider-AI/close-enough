@@ -229,6 +229,16 @@ extension LocalDecoder {
     }
 }
 
+extension LocalDecoder {
+    /// The new case of the word after the cursor after an edit (KBDecoder, Edits.fixCase), on the decoder's thread.
+    func fixCase(before: String, after: String, was: String) async throws -> (lead: Int, old: String, new: String)? {
+        try await timed {
+            guard let dec = self.loaded() else { throw Failure(what: self.failureText ?? "no decoder") }
+            return Edits.fixCase(before: before, after: after, was: was, cases: dec.builder.cases)
+        }.result
+    }
+}
+
 /// The decoder's thread: one job at a time, at QoS userInteractive, set on the thread itself.
 /// llama.cpp's thread pool is made on it and takes its QoS. On a system queue the judge ran 5 times slower.
 /// Between jobs it sleeps. A spin from each touch-down until the decode (at most 0.4 s) kept the chip's clock up:

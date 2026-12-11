@@ -94,14 +94,18 @@ def deleted_word(deleted: str) -> str | None:
     return found[0] if len(found) == 1 else None
 
 
-def fix_case(before: str, after: str) -> str | None:
+def fix_case(before: str, after: str, was: str | None = None) -> str | None:
     """The first word of `after` in the case that its place calls for, or None if it needs no change.
 
     After a sentence end, a lower-case word gets a capital. In mid-sentence, a word with a capital first letter, and no
     other capital, gets its lower case when English text writes it so most often (`forms`): "Framing" -> "framing",
-    but "Sierra" stays. "I" and its forms stay. The keyboard calls it after an edit and after a deleted period."""
+    but "Sierra" stays. "I" and its forms stay. The keyboard calls it after an edit and after a deleted period, with
+    `was`, the text before the cursor before them. It changes the word only if they changed whether the cursor is at a
+    sentence's start: a word put in before "New York" leaves "New" as it is."""
     m = re.match(r"\s*([A-Za-z][a-z'’]*)(?![\w])", after)
     if not m or not before.strip():
+        return None
+    if was is not None and starts_sentence(was) == starts_sentence(before):
         return None
     w = m.group(1)
     if w.lower().replace("’", "'") in I_FORMS:
