@@ -9,6 +9,7 @@ struct DecodeReply: Decodable {
     let ms: Double?
     let error: String?
     var head: String? = nil  // the text before the word in progress (TouchDecoder.head)
+    var back: Int? = nil  // an edit's: how much of the window the text takes the place of (TouchDecoder.Result.back)
 }
 
 #if KB_DEV

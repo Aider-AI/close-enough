@@ -33,6 +33,9 @@ public struct Settings {
     public var wordEnd = true  // the first taps may end the field's word before the message (kb/decoder.py, word_end)
     public var litPrune: Double? = -1000.0
     public var swipePrior = 0.0
+    // Edits (kb/decoder.py `edits`, kb/edits.py): the window before the cursor may be written again, the judge reads
+    // the text after the cursor, and a word that the user just deleted costs more to give back.
+    public var edits = true, softMark = 3.0, deletedCost = 8.0, afterWords = 6
     public init() {}
 }
 
@@ -47,7 +50,8 @@ public struct Arc {
     public var costs: [Double] = []
     public var prior = 0.0
     public var typed = false  // letters glued to a digit (Touches.glued): no capital at a sentence start
-    public var cont = false  // the rest of the field's word before the message (LatticeBuilder.frag): no space
+    public var cont = false  // the rest of the word that a root ends in (LatticeBuilder.frag): no space
+    public var root = ""  // for `cont`: the text of that root
 }
 
 /// A word's case forms and their costs (kb/rules.py, forms and shifted; the table of kb/case_forms.tsv.gz).
@@ -220,8 +224,9 @@ public final class LatticeBuilder {
     public var cfg: Settings
     /// The field's text before the message ends in a letter or a digit: two quick spaces at its start type ". ".
     public var afterWord = false
-    /// The word that the field's text ends in, which the message's first taps may end (kb/decoder.py, Decoder.frag).
-    public var frag = ""
+    /// The word that a root of the search ends in, which the message's first taps may end (kb/decoder.py, Root.frag),
+    /// and that root's text. At most one root ends in a word.
+    public var frag = "", fragRoot = ""
     public let base: TapModel  // the tap model with no typist's offsets
     let index: [String: Int]
     var runs: [Int: (L: [[Float]], run: TapMatcher.Run)] = [:], spellRuns: [Int: (L: [[Float]], run: TapMatcher.Run)] = [:]
@@ -428,9 +433,9 @@ public final class LatticeBuilder {
         }
     }
 
-    /// The message's first taps may end the word that the field holds before the cursor (`frag`; kb/decoder.py,
-    /// _cont_arcs). Each lexicon word that starts with that word and fits the taps gives an arc of its rest, and so do
-    /// the tapped letters as typed. Such an arc joins the word with no space (`cont`).
+    /// The message's first taps may end the word that a root ends in (`frag`; kb/decoder.py, _cont_arcs). Each lexicon
+    /// word that starts with that word and fits the taps gives an arc of its rest, and so do the tapped letters as
+    /// typed. Such an arc joins the word with no space (`cont`), and only after that root (`fragRoot`).
     func contArcs(_ t: Touches, _ out: inout [Arc]) {
         let n = t.n, shift = t.events.map(\.shift)
         var T = 1
@@ -473,13 +478,13 @@ public final class LatticeBuilder {
                 let (texts, costs) = restForms(w, shift[0])
                 if !texts.isEmpty {
                     out.append(Arc(end: k, kind: "word", texts: texts, ev: ev, src: "tap", logf: lex.logf[index[w]!],
-                                   costs: costs, cont: true))
+                                   costs: costs, cont: true, root: fragRoot))
                 }
             }
             if endsClean, let l = lit, !l.isEmpty, !words.contains(where: { $0.w == (frag + l).lowercased() }) {
                 let typed = String(l.enumerated().map { (shift[$0] ?? "").isEmpty ? $1 : Character($1.uppercased()) })
                 out.append(Arc(end: k, kind: "word", texts: [typed], ev: litEv, src: "lit", logf: cfg.oovLogf,
-                               typed: (0..<k).contains { t.glued[$0] }, cont: true))
+                               typed: (0..<k).contains { t.glued[$0] }, cont: true, root: fragRoot))
             }
         }
     }

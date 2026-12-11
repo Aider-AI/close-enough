@@ -17,7 +17,7 @@ import json
 import math
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -28,6 +28,7 @@ from .reader import SwipeReader
 from .rules import (ATTACH, GLUE, capitalize, finish, forms, sentence_forms, shifted,  # noqa: F401 (tests: capitalize)
                     starts_sentence)
 from .shorthand import get_shorthand
+from .edits import deleted_word, fragment, is_edit, right_piece, variants, window  # noqa: F401 (scripts: fragment)
 from .lexicon import Lexicon, skeleton
 from .taps import DEAD, MAX_TAPS, SpellMatcher, TapMatcher, TapModel
 
@@ -117,19 +118,26 @@ DEFAULTS = dict(
     # that a common word does not win twice. The pruning does not see it. Taps need none: the tap model is a
     # likelihood.
     swipe_prior=0.0,
+    # An edit is a message typed with text after the cursor, or after the user deleted text there (kb/edits.py). With
+    # `edits`, the window before the cursor ("it.", "are. ", the rest of a cut word) may be written again: a period
+    # right after its word may go at `soft_mark`, and a cut word may be typed again from its start. The judge reads up
+    # to `after_words` words of the text after the cursor after each text of the exact decode's final beam. A word
+    # that the user just deleted costs `deleted_cost` if it comes back.
+    edits=True,
+    soft_mark=3.0,
+    deleted_cost=8.0,
+    after_words=6,
 )
 
-def fragment(before: str) -> str:
-    """The word that the field's text ends in, when the text ends in a letter: its letters and apostrophes, from
-    the last other character. "" if the text ends in no letter, if a digit comes right before the word ("2p" is
-    a unit after a number), or if the word is longer than a word's taps can be."""
-    k = len(before)
-    while k and (before[k - 1].isalpha() or before[k - 1] == "'"):
-        k -= 1
-    w = before[k:].lstrip("'")
-    if not w or not w[-1].isalpha() or (k and before[k - 1].isdigit()) or len(w) > MAX_TAPS:
-        return ""
-    return w
+
+@dataclass
+class Root:
+    """A text that the search starts from: the window, or one of its variants (kb/edits.py, variants)."""
+    text: str  # as the field will show it, with no space at its end
+    piece: str  # as the judge reads it after the prompt: with a space before it if the field has one there
+    cost: float  # against the evidence
+    space: bool  # the window ends in a space: the next word needs none of its own
+    frag: str  # the word it ends in, which the first taps may end (`word_end`); "" if it ends in no letter
 
 
 @dataclass
@@ -144,7 +152,8 @@ class Arc:
     costs: tuple = ()  # the cost of each form in `texts` (none: all 0)
     prior: float = 0.0  # added to `ev` in the search only, not in the pruning (`swipe_prior`)
     typed: bool = False  # letters glued to a digit (Touches.glued): no capital at a sentence start
-    cont: bool = False  # the rest of the word that the field holds before the message (Decoder.frag): no space
+    cont: bool = False  # the rest of the word that a root ends in (Root.frag): no space
+    root: str = ""  # for `cont`: the text of that root
 
 
 @dataclass
@@ -166,6 +175,7 @@ class Hyp:
     run: str = ""
     base: int = ROOT_ROW
     base_lm: float = 0.0
+    right: float = 0.0  # in an edit's exact decode: the judge's log-probability of the text after the cursor
 
 
 def _length(pts) -> float:
@@ -334,8 +344,13 @@ class Decoder:
         self.abc = get_layer("abc")
         self.fresh_line = False
         self.after_word = False  # the field's text before the message ends in a letter or a digit (Touches)
-        self.frag = ""  # the word that the field's text ends in, which the message's taps may end (`word_end`)
-        self.frag_piece = ""  # that word as the judge reads it, with the space before it if the field has one
+        self.roots: list[Root] = []  # the texts that the search starts from: the window and its variants
+        self.frag_any = False  # a root ends in a word that the first taps may end
+        self.cut = ""  # the field's text before the window
+        self.keep = False  # the reply's text takes the window's place (a request with a window); else it follows it
+        self.right = ""  # an edit's text after the cursor, as the judge reads it after the exact decode's texts
+        self.gone: str | None = None  # the word that the user deleted at the cursor (`deleted_cost`)
+        self.cut_start = False  # a message right after `cut` starts a sentence
         self.sess: dict | None = None  # the memory of the current typing session
         self.fits: dict[str, tuple[TapModel, int]] = {}  # per session: the typist's tap model, and the taps it saw
         # per session: the last decode's touch ids, and the (position, text, space due) at each start of a word on
@@ -358,8 +373,10 @@ class Decoder:
                 self._swipe_arcs(t, i, out)
             if t.is_tap[i]:  # a letter tap, or a swipe so short that it may be one
                 self._tap_arcs(t, i, out, shorthand)
-                if i == 0 and self.frag:
-                    self._cont_arcs(t, out)
+                if i == 0:
+                    for r in self.roots:
+                        if r.frag:
+                            self._cont_arcs(t, out, r)
             elif e["type"] != "swipe":
                 self._symbol_arcs(t, i, out)
             if t.taken:  # a sure dot's two taps are the dot's alone: no word may take one as an extra tap
@@ -477,11 +494,11 @@ class Decoder:
                 text, ev, k = text + (key.upper() if shift[i + k] else key), ev + reads[i + k]["key_lp"], k + 1
             out.append(Arc(i + k, "word", (text.strip() or ".",), ev, "lit", c["oov_logf"]))
 
-    def _cont_arcs(self, t: Touches, out: list[Arc]) -> None:
-        """The message's first taps may end the word that the field holds before the cursor (`frag`). Each lexicon
-        word that starts with that word and fits the taps gives an arc of its rest, and so do the tapped letters as
-        typed. Such an arc joins the word with no space (`cont`)."""
-        c, n, reads, shift, F = self.cfg, t.n, t.reads, t.shift, self.frag
+    def _cont_arcs(self, t: Touches, out: list[Arc], root: Root) -> None:
+        """The message's first taps may end the word that a root ends in (`Root.frag`). Each lexicon word that starts
+        with that word and fits the taps gives an arc of its rest, and so do the tapped letters as typed. Such an arc
+        joins the word with no space (`cont`), and only after that root."""
+        c, n, reads, shift, F = self.cfg, t.n, t.reads, t.shift, root.frag
         T = 1
         while T < n and t.is_tap[T] and T < MAX_TAPS:
             T += 1
@@ -500,18 +517,19 @@ class Decoder:
                 ok = c["split_min"]
                 words = [(w, ev) for w, ev in words if ev >= ok][:3] if ok is not None else []
             for w, ev in words:
-                texts, costs = self._rest_forms(w, shift[0])
+                texts, costs = self._rest_forms(w, shift[0], F)
                 if texts:
-                    out.append(Arc(k, "word", texts, ev, "tap", self.lex.logf[self.lex.index[w]], costs, cont=True))
+                    out.append(Arc(k, "word", texts, ev, "tap", self.lex.logf[self.lex.index[w]], costs, cont=True,
+                                   root=root.text))
             if ends_clean and lit and (F + lit).lower() not in {w for w, _ in words}:
                 typed = "".join(ch.upper() if shift[j] else ch for j, ch in enumerate(lit))
-                out.append(Arc(k, "word", (typed,), lit_ev, "lit", c["oov_logf"], typed=any(t.glued[:k]), cont=True))
+                out.append(Arc(k, "word", (typed,), lit_ev, "lit", c["oov_logf"], typed=any(t.glued[:k]), cont=True,
+                               root=root.text))
 
-    def _rest_forms(self, w: str, shift) -> tuple[tuple, tuple]:
-        """The forms of lexicon word `w` after `frag`, and their costs: the rests of the forms that write the
-        fragment as the field has it, else the rest of the commonest form. The user wrote the fragment, so its case
-        costs nothing. A shift on the first tap works on the rest."""
-        F = self.frag
+    def _rest_forms(self, w: str, shift, F: str) -> tuple[tuple, tuple]:
+        """The forms of lexicon word `w` after the fragment `F`, and their costs: the rests of the forms that write
+        the fragment as the field has it, else the rest of the commonest form. The fragment is in the field, so its
+        case costs nothing. A shift on the first tap works on the rest."""
         if len(w) <= len(F) or not w.startswith(F.lower()):
             return (), ()
         texts, costs = forms(w)
@@ -554,7 +572,7 @@ class Decoder:
         if a.kind == "space" or a.src == "dot":  # the dot's second tap is the space after the period
             return a.ev, 1
         if a.kind == "word":
-            gap = c["nospace"] if (a.src != "swipe" and not a.cont and not s and (i > 0 or self.frag)) else 0.0
+            gap = c["nospace"] if (a.src != "swipe" and not a.cont and not s and (i > 0 or self.frag_any)) else 0.0
             return a.ev + gap + c["unigram"] * a.logf + (lit if a.src == "lit" else 0.0), 1 if a.src == "swipe" else 0
         return a.ev, 0
 
@@ -753,6 +771,38 @@ class Decoder:
             return whole[len(had):], h.row, h.lm, (run, h.base, h.base_lm)
         return whole, h.base, h.base_lm, (run, h.base, h.base_lm)
 
+    def _read_right(self, beam: list[Hyp], ref, unref) -> list[Hyp]:
+        """The beam at the end of an edit, each text scored again with the text after the cursor (`right`) read after
+        it, best first. One batched judge pass; the rows it makes are released."""
+        J, lam = self.judge, self.cfg["lam"]
+        todo = [h for h in beam if h.row < 0 and not h.over]
+        if todo:
+            for h, r in zip(todo, J.feed([h.par for h in todo], [list(h.rest) for h in todo])[0]):
+                unref(h.par)
+                h.row = r
+                ref(r)
+        jobs, out = [], []
+        for h in beam:
+            piece = self.right
+            if h.space and not piece[:1].isspace():
+                piece = " " + piece
+            if h.over:
+                out.append((h, self.cfg["rough_token"] * len(J.tokens(piece))))
+                continue
+            toks, row, lm, _ = self._extend(h, piece)
+            if not toks or len(toks) > J.room(row):
+                out.append((h, self.cfg["rough_token"] * len(J.tokens(piece))))
+                continue
+            jobs.append((h, toks, row, lm))
+        if jobs:
+            rows, later = J.feed([j[2] for j in jobs], [j[1] for j in jobs])
+            first = J.next_logp([j[2] for j in jobs], [j[1][0] for j in jobs])
+            J.release(rows)
+            for (h, toks, row, lm), v, lps in zip(jobs, first, later):
+                out.append((h, lm + float(v) + sum(lps) - h.lm))
+        got = [replace(h, score=h.score + lam * gain, right=gain) for h, gain in out]
+        return sorted(got, key=lambda h: -h.score)
+
     def search(self, arcs: list[list[Arc]], sess: dict | None = None, final: bool = True,
                held: tuple[int, str, bool] | None = None) -> Hyp | None:
         """Beam search over the lattice. At each position, each (hypothesis, arc, form) is a candidate. Its first
@@ -817,20 +867,25 @@ class Decoder:
                 worst = min(slot, key=lambda k: slot[k].score)
                 drop(slot.pop(worst))
 
-        root = Hyp("", False, "", 0.0, 0.0, 0.0, row=ROOT_ROW)
-        if self.frag:  # every text starts with the word that the field holds before the cursor (`word_end`)
-            row = row_memo.get(0)
-            if row is None:
-                toks = J.tokens(self.frag_piece)
+        for r in self.roots or [Root("", "", 0.0, False, "")]:
+            if not r.text:
+                add(0, Hyp("", False, "", -r.cost, 0.0, -r.cost, row=ROOT_ROW))
+                continue
+            # Every text starts with the root: the end of the field before the cursor, as it is or changed.
+            key = ("root", r.piece)
+            node = intern.get(key)
+            if node is None:
+                node = intern[key] = len(intern) + 1
+            row, lm = row_memo.get(node), lp_memo.get(key)
+            if row is None or lm is None:
+                toks = J.tokens(r.piece)
                 rows, later = J.feed([ROOT_ROW], [toks])
                 row, lm = rows[0], float(J.next_logp([ROOT_ROW], [toks[0]])[0]) + sum(later[0])
                 refs[row] = refs.get(row, 0)  # the root holds it from `add` on
-                if sess is not None:
-                    sess["frag_lm"] = lm
-            else:
-                lm = sess["frag_lm"]
-            root = Hyp(self.frag, False, "word", 0.0, lm, lam * lm, row=row, run=self.frag_piece)
-        add(0, root)
+                lp_memo[key] = lm
+            # After a digit, a tapped word joins as typed ("70" and "k" give "70k"), as the keyboard writes it.
+            last = "digit" if r.text[-1].isdigit() else "word" if r.text[-1].isalnum() else "punct"
+            add(0, Hyp(r.text, r.space, last, -r.cost, lm, -r.cost + lam * lm, row=row, node=node, run=r.piece))
         for i in range(n + 1):
             beam = sorted(pending[i].values(), key=lambda h: -h.score)
             pending[i] = {}
@@ -843,6 +898,8 @@ class Decoder:
                     return None
                 beam = [keep]
             if i == n:
+                if final and self.right and beam:
+                    beam = self._read_right(beam, ref, unref)
                 for h in beam:
                     drop(h)
                 if sess is not None:  # forget the rows this decode did not use
@@ -877,14 +934,23 @@ class Decoder:
                                        row=h.row, par=h.par, rest=h.rest, back=h.back, node=h.node, over=h.over,
                                        run=h.run, base=h.base, base_lm=h.base_lm))
                         continue
+                    if a.cont and h.text != a.root:  # the rest of another root's word
+                        continue
                     sep, pen, due = self._join(h, a)
                     texts, costs = a.texts, a.costs
                     if a.kind == "word" and not a.typed:
                         s = h.text + sep  # the judge reads each message as the start of a text
                         if not s.strip() or (s[-1:].isspace() and starts_sentence(s)):
                             texts, costs = sentence_forms(texts, costs)
+                    gone = self.gone if a.kind == "word" and not a.typed else None
+                    start = bool(gone) and not a.cont and (starts_sentence(h.text + sep) if h.text.strip()
+                                                           else self.cut_start)
                     for f, form in enumerate(texts):
                         ev = h.ev + a.ev + a.prior + pen - (c["case_weight"] * costs[f] if costs else 0.0)
+                        if gone:  # the user just deleted this word here: giving it back costs `deleted_cost`
+                            shown = (fragment(h.text) + form) if a.cont else (form[:1].upper() + form[1:] if start else form)
+                            if shown == gone:
+                                ev -= c["deleted_cost"]
                         piece = sep + form
                         if not J.tokens(piece):
                             continue
@@ -1050,10 +1116,10 @@ class Decoder:
         if session is None:
             return None
         if (self.sess is None or self.sess["id"] != session or self.sess["epoch"] != J.epoch
-                or self.sess["frag"] != self.frag_piece  # the texts start from another word of the field
+                or self.sess["frag"] != self.root_key  # the texts start from other text of the field
                 or len(self.sess["intern"]) > 300_000):  # a very long session: start its memory over
             self._forget()
-            self.sess = {"id": session, "epoch": J.epoch, "frag": self.frag_piece, "refs": {}, "intern": {}, "lp": {},
+            self.sess = {"id": session, "epoch": J.epoch, "frag": self.root_key, "refs": {}, "intern": {}, "lp": {},
                          "rows": {}}
         return self.sess
 
@@ -1068,26 +1134,49 @@ class Decoder:
         self.sess = None
 
     def decode(self, events: list[dict], context: list[dict], shorthand: bool, session: str | None = None,
-               final: bool = True, before: str = "") -> dict:
+               final: bool = True, before: str = "", after: str = "", deleted: str = "") -> dict:
         """Decode the whole message. `session` names a typing session whose work is remembered between calls.
         `final` false means the user is still typing: the word in progress is then only scored roughly. `before` is
         the text before the message in the field (the iOS keyboard sends it): the message's first word gets a
-        capital only when it starts a sentence."""
+        capital only when it starts a sentence.
+
+        An edit (kb/edits.py) also sends `after`, the text after the cursor, and `deleted`, what the user deleted at
+        the cursor. Its reply's `back` is the number of characters at the end of `before` that `text` takes the
+        place of, and `text` is exact: the keyboard puts no space of its own before it. Any other reply's text
+        follows `before` (and the field's last word, which the first taps may end), and has no `back`."""
         t0 = time.perf_counter()
         live = [e for e in events if not e.get("deleted")]
-        frag = fragment(before) if self.cfg["word_end"] and live else ""
-        cut = before[:len(before) - len(frag)]  # the text before the message, without that word
+        c = self.cfg
+        edit = bool(c["edits"] and live and is_edit(after, deleted))
+        win = window(before, after, deleted) if edit else (fragment(before) if c["word_end"] and live else "")
+        cut = before[:len(before) - len(win)]  # the text before the message, without the window
         with self.lock:
-            use = cut if self.cfg["use_before"] else ""
+            use = cut if c["use_before"] else ""
             # The message starts a line of the field: the judge then reads its first word with no space before it.
-            self.fresh_line = self.cfg["use_before"] and use.rstrip(" \t").endswith("\n")
+            self.fresh_line = c["use_before"] and use.rstrip(" \t").endswith("\n")
             self.after_word = before[-1:].isalnum()
-            self.frag = frag
             glued = self.fresh_line or (use.strip(" \t") != "" and not use[-1:].isspace())  # "(word" has no space
-            self.frag_piece = frag if glued or not frag else " " + frag
-            self.judge.set_prompt(self.prompt(context, use, self.cfg["header"]))
+            self.roots = []
+            # The cut variant comes after the lattice, which tells whether the taps spell the cut word again.
+            for text, cost in variants(win, after, deleted, False, c) if edit else [(win, 0.0)]:
+                body = text.rstrip(" \t")
+                space = body != text
+                self.roots.append(Root(body, body if glued or not body else " " + body, cost, space,
+                                       fragment(body) if c["word_end"] and not space else ""))
+            self.frag_any = any(r.frag for r in self.roots)
+            self.root_key = tuple(r.piece for r in self.roots)
+            self.cut, self.cut_start = cut, starts_sentence(cut)
+            self.right = right_piece(after, c["after_words"]) if edit else ""
+            self.gone = deleted_word(deleted) if edit else None
+            self.judge.set_prompt(self.prompt(context, use, c["header"]))
             passes = self.judge.passes
             lat = self._lattice_for(live, shorthand, session, final)
+            if edit and win[-1:].isalpha():  # a cut word typed again from its start (kb/edits.py, variants)
+                word = win.lower()
+                again = any(a.kind == "word" and not a.cont and a.texts[0].lower().startswith(word) for a in lat[0])
+                if again and len(variants(win, after, deleted, True, c)) > len(self.roots):
+                    self.roots.append(Root("", "", 0.0, False, ""))
+                    self.root_key = tuple(r.piece for r in self.roots)
             t1 = time.perf_counter()
             hold = self._hold(live, session) if session and not final and self.cfg["hold_words"] else None
 
@@ -1122,6 +1211,7 @@ class Decoder:
             passes = self.judge.passes - passes
             if session:
                 self._remember_shown(session, live, best)
+            roots = self.roots
         words, first, h = [], None, best
         while h.back:
             prev, start, arc, form = h.back
@@ -1131,10 +1221,34 @@ class Decoder:
                 words.append({"text": form, "alts": others[:5]})
                 first = (arc.texts[0], form)
             h = prev
-        text = self._finish(best.text, first, before)
-        return {"text": text, "score": best.score, "model": self.name, "ms": round(1000 * (time.perf_counter() - t0)),
-                "lattice_ms": round(1000 * (t1 - t0)), "passes": passes, "words": words[::-1], "held": held,
-                "head": self._head(live, best, before)}
+        root = next((r for r in roots if r.text == h.text), None) or Root("", "", 0.0, False, "")
+        text = self._finish(best.text, first, cut, root)
+        out = {"text": text, "score": best.score, "model": self.name, "ms": round(1000 * (time.perf_counter() - t0)),
+               "lattice_ms": round(1000 * (t1 - t0)), "passes": passes, "words": words[::-1], "held": held,
+               "head": self._head(live, best, cut, root)}
+        if edit:
+            # The field as the decode leaves it, against the field now: the end of `before` that changes, and the
+            # text that takes its place. The head is the field up to the word in progress, from the same place.
+            pad = ""
+            if not root.text and text[:1] not in ("", " ", ".") and cut and not cut[-1].isspace():
+                # No window: the space that the keyboard puts after the field's text (`sep`) for a swipe or a space
+                # tap, or after a mark. An edit's text is exact, so the keyboard puts none of its own.
+                e = live[0]
+                tap = e["type"] == "tap" and get_layer(e.get("layer", "abc")).nearest(*e["pts"][0][:2]) == " "
+                if e["type"] == "swipe" or tap or cut[-1] in ".,!?;:":
+                    pad = " "
+            full = cut + root.text + pad + text
+            k = 0
+            while k < min(len(full), len(before)) and full[k] == before[k]:
+                k += 1
+            out["text"], out["back"], out["right"] = full[k:], len(before) - k, round(best.right, 3)
+            if out["head"] is not None:
+                head = out["head"]
+                if head == "" and root.text:  # the first word: after the root's space, or a mark's
+                    head = " " if root.space or root.text[-1] in ".,!?;:" else ""
+                hfull = cut + root.text + pad + head
+                out["head"] = hfull[k:] if len(hfull) >= k and hfull[:k] == before[:k] else None
+        return out
 
     def _run_start(self, live: list[dict]) -> int:
         """The first of the message's trailing letter taps: the word in progress. len(live) if there is none."""
@@ -1144,10 +1258,11 @@ class Decoder:
             p -= 1
         return p
 
-    def _head(self, live: list[dict], best: Hyp, before: str) -> str | None:
-        """The text before the word in progress, as the field shows it, with the space due before that word. The
-        keyboard shows the word's own taps after it until the word ends, so that a word does not change under the
-        finger. None if the message ends in no letter tap, or if a word on the best path crosses the word's start."""
+    def _head(self, live: list[dict], best: Hyp, cut: str, root: Root) -> str | None:
+        """The text before the word in progress, as the field shows it after the root, with the space due before that
+        word. The keyboard shows the word's own taps after it until the word ends, so that a word does not change
+        under the finger. None if the message ends in no letter tap, or if a word on the best path crosses the word's
+        start. For the first word, "": as typed, also when it may end the root's last word."""
         p = self._run_start(live)
         if p == len(live):
             return None
@@ -1156,8 +1271,8 @@ class Decoder:
             h, pos = h.back[0], h.back[1]
         if pos != p:
             return None
-        if not h.text.strip() or (self.frag and not h.back and not h.space):
-            return ""  # the first word: as typed, also when it may end the field's word
+        if not h.back or not h.text.strip():
+            return ""
         first, g = None, h
         while g.back:
             prev, _, arc, form = g.back
@@ -1165,14 +1280,24 @@ class Decoder:
                 first = (arc.texts[0], form)
             g = prev
         gap = " " if h.space or h.last in ("punct", "word") else ""  # as _join puts a tapped word after it
-        text = self._finish(h.text, first, before)
+        text = self._finish(h.text, first, cut, root)
         return text + gap if text.strip() else gap
 
-    def _finish(self, text: str, first: tuple | None, before: str) -> str:
-        """`finish`, with the field's word (`frag`) taken off the front. A new word after that word keeps its
-        space: the keyboard writes letter taps onto the field's text with none of its own."""
-        if not self.frag:
-            return finish(text, first, before)
-        rest = text[len(self.frag):]
-        body = finish(rest, first, before) if rest.strip() else ""
-        return (" " if rest[:1].isspace() and body else "") + body
+    def _finish(self, text: str, first: tuple | None, cut: str, root: "Root") -> str:
+        """`finish` for the text after the root (the end of the field that the decode starts from; `cut` is the field
+        before it). A new word after the root keeps its space: the keyboard writes letter taps onto the field's text
+        with none of its own. Letters that end the root's last word are finished with that word, so that they are
+        not read as a word of their own: "th" and "i" stay "thi", not "thI"."""
+        if not root.text:
+            return finish(text, first, cut)
+        rest = text[len(root.text):]
+        if not rest.strip():
+            return ""
+        lead = cut + root.text
+        if rest[:1].isspace():
+            return " " + finish(rest, first, lead + (" " if root.space else ""))
+        w = fragment(root.text)  # `rest` ends the root's last word
+        if not w:  # glued to a digit or a mark: a word of its own, with no space
+            return finish(rest, first, lead)
+        joined = finish(w + rest, None, lead[:len(lead) - len(w)])
+        return joined[len(w):]

@@ -14,6 +14,8 @@ final class LocalDecoder: @unchecked Sendable {
         let session: String?
         let events: [Touch]
         let before: String?
+        let after: String?  // an edit's (KBDecoder.Edits)
+        let deleted: String?
         let final: Bool?
     }
 
@@ -154,7 +156,8 @@ final class LocalDecoder: @unchecked Sendable {
         let live = req.events.filter { $0.deleted != true }
         let res: TouchDecoder.Result
         do {
-            res = try dec.decode(live, context: [], session: req.session, final: req.final ?? false, before: req.before ?? "") {
+            res = try dec.decode(live, context: [], session: req.session, final: req.final ?? false, before: req.before ?? "",
+                                 after: req.after ?? "", deleted: req.deleted ?? "") {
                 read(live[$0])
             }
         } catch is KBDecoder.Stopped {
@@ -171,13 +174,14 @@ final class LocalDecoder: @unchecked Sendable {
         let ms = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6
         let model = "phone: reader+smollm2-135m-q8"
         let reply = DecodeReply(text: res.text, literal: dec.literal(req.events, swipes: swipes), swipes: swipes, model: model,
-                                ms: ms, error: nil, head: res.head)
+                                ms: ms, error: nil, head: res.head, back: res.back)
         #if !KB_DEV
         _ = (j0, k0, f0, readMs)  // the typing log's numbers: Debug build only
         return (reply, [:])
         #else
         func r1(_ x: Double) -> Double { (x * 10).rounded() / 10 }
         return (reply, ["ms": (ms * 10).rounded() / 10, "lattice_ms": (res.latticeMs * 10).rounded() / 10, "passes": res.passes,
+                        "back": res.back as Any, "right": res.right as Any,
                         "held": res.held as Any, "model": model, "judge": self.judgeID, "source": Self.source,
                         // Where the time went, for the typing log: inside llama.cpp, in the reader, and the judge's load.
                         "judge_ms": r1(judge.runMs - j0), "judge_tokens": judge.tokensFed - k0, "judge_fulls": judge.fulls - f0,

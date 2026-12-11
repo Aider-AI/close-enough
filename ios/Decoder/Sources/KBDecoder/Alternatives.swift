@@ -137,7 +137,7 @@ extension TouchDecoder {
         }
         guard !cands.isEmpty else { return [] }
         freshLine = useBefore && Rules.rstrip(before, " \t").hasSuffix("\n")
-        (frag, fragPiece) = ("", "")  // the candidates follow `before` as a whole
+        (roots, rootKey, rightText, gone) = ([], "", "", nil)  // the candidates follow `before` as a whole
         try judge.setPrompt(Self.prompt([], before: useBefore ? before : ""))
         var L = held
         L[a] = cands

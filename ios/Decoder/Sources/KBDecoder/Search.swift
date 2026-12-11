@@ -118,6 +118,7 @@ final class Hyp {
     var row: Int, par: Int, rest: [Int32]
     var back: (prev: Hyp, start: Int, arc: Arc, form: String)?
     var node: Int, over: Bool
+    var right = 0.0  // in an edit's exact decode: the judge's log-probability of the text after the cursor
     /// The run: the text since the last space before a word, which the judge reads as a whole (TouchDecoder.extend).
     /// `base` is the judge row of the text before the run, and `baseLm` its score.
     var run: Run
@@ -150,10 +151,19 @@ struct MemoKey: Hashable { let node: Int; let text: String }
 
 /// The memory of one typing session (kb/decoder.py, _session).
 final class SearchMemory {
-    let id: String, epoch: Int, frag: String  // frag: TouchDecoder.fragPiece, which every text starts from
+    let id: String, epoch: Int, roots: String  // TouchDecoder.rootKey: the texts that every text starts from
     var refs: [Int: Int] = [:], intern: [MemoKey: Int] = [:], lp: [MemoKey: Double] = [:], rows: [Int: Int] = [:]
-    var fragLm = 0.0  // the judge's score of `frag`
-    init(id: String, epoch: Int, frag: String = "") { self.id = id; self.epoch = epoch; self.frag = frag }
+    init(id: String, epoch: Int, roots: String = "") { self.id = id; self.epoch = epoch; self.roots = roots }
+}
+
+/// A text that the search starts from: the window, or one of its variants (kb/decoder.py, Root).
+struct Root {
+    var text: String  // as the field will show it, with no space at its end
+    var piece: String  // as the judge reads it after the prompt: with a space before it if the field has one there
+    var cost: Double  // against the evidence
+    var space: Bool  // the window ends in a space: the next word needs none of its own
+    var frag: String  // the word it ends in, which the first taps may end (wordEnd); "" if it ends in no letter
+    static let empty = Root(text: "", piece: "", cost: 0, space: false, frag: "")
 }
 
 /// The reader + judge decoder (kb/decoder.py, Decoder): the lattice, then a beam search with the judge.
@@ -163,7 +173,10 @@ public final class TouchDecoder {
     public struct Result { public let text: String; public let held: String?; public let passes: Int
         public let latticeMs: Double; public let ms: Double
         /// The text before the word in progress (kb/decoder.py, _head), or nil.
-        public let head: String? }
+        public let head: String?
+        /// For an edit: the number of scalars at the end of `before` that `text` (and `head`) take the place of, and
+        /// the judge's score of the text after the cursor. nil for any other message.
+        public var back: Int? = nil, right: Double? = nil }
 
     public let builder: LatticeBuilder, judge: Judge
     public var beam = 8, rounds = 4
@@ -173,9 +186,11 @@ public final class TouchDecoder {
     /// keyboard sets it for an exact decode at a pause, which a new touch makes stale. This saves battery.
     public var stop: (() -> Bool)?
     var freshLine = false
-    /// The word that the field's text ends in, which the message's first taps may end (kb/decoder.py, Decoder.frag),
-    /// and that word as the judge reads it, with the space before it if the field has one.
-    var frag = "", fragPiece = ""
+    /// The texts that the search starts from (kb/decoder.py, Decoder.roots), and their pieces joined (the session's key).
+    var roots: [Root] = [], rootKey = ""
+    /// An edit's text after the cursor as the judge reads it, the word that the user deleted there, and whether a
+    /// message right after the field's text before the window starts a sentence.
+    var rightText = "", gone: String?, cutStart = false
     var sess: SearchMemory?
     var fit = LatticeBuilder.Session(), fitID: String?
     var shown: (id: String, ids: [String], nodes: [(Int, String, Bool)])?
@@ -272,20 +287,72 @@ public final class TouchDecoder {
             }
         }
 
-        var root = Hyp("", false, "", 0, 0, 0, row: 0)
-        if !frag.isEmpty {  // every text starts with the word that the field holds before the cursor (wordEnd)
-            var row = mem.rows[0] ?? -1, lm = mem.fragLm
-            if row < 0 {
-                let toks = J.tokens(fragPiece)
+        /// The beam at the end of an edit, each text scored again with the text after the cursor (`rightText`) read
+        /// after it, best first (kb/decoder.py, _read_right). One batched judge pass; the rows it makes are released.
+        func readRight(_ beam: [Hyp]) throws -> [Hyp] {
+            let todo = beam.filter { $0.row < 0 && !$0.over }
+            if !todo.isEmpty {
+                let made = try J.feed(parents: todo.map(\.par), seqs: todo.map(\.rest)).rows
+                for (h, r) in zip(todo, made) {
+                    unref(h.par)
+                    h.row = r
+                    ref(r)
+                }
+            }
+            var jobs: [(h: Hyp, toks: [Int32], row: Int, lm: Double)] = [], out: [(Hyp, Double)] = []
+            for h in beam {
+                var piece = rightText
+                if h.space && !(piece.unicodeScalars.first.map(Edits.space) ?? false) { piece = " " + piece }
+                if h.over {
+                    out.append((h, roughToken * Double(J.tokens(piece).count)))
+                    continue
+                }
+                let ext = extend(h, piece)
+                if ext.toks.isEmpty || ext.toks.count > J.room(ext.row) {
+                    out.append((h, roughToken * Double(J.tokens(piece).count)))
+                    continue
+                }
+                jobs.append((h, ext.toks, ext.row, ext.lm))
+            }
+            if !jobs.isEmpty {
+                let (rows, later) = try J.feed(parents: jobs.map(\.row), seqs: jobs.map(\.toks))
+                let first = J.nextLogp(rows: jobs.map(\.row), toks: jobs.map { $0.toks[0] })
+                J.release(rows)
+                for (k, j) in jobs.enumerated() {
+                    out.append((j.h, j.lm + Double(first[k]) + later[k].reduce(0.0) { $0 + Double($1) } - j.h.lm))
+                }
+            }
+            for (h, gain) in out {
+                h.score += lam * gain
+                h.right = gain
+            }
+            return out.map(\.0).stableSorted { $0.score > $1.score }
+        }
+
+        for r in roots.isEmpty ? [Root.empty] : roots {
+            if r.text.isEmpty {
+                add(0, Hyp("", false, "", -r.cost, 0, -r.cost, row: 0))
+                continue
+            }
+            // Every text starts with the root: the end of the field before the cursor, as it is or changed.
+            let key = MemoKey(node: -1, text: r.piece)
+            let node: Int
+            if let got = mem.intern[key] { node = got } else { node = mem.intern.count + 1; mem.intern[key] = node }
+            var row = mem.rows[node] ?? -1, lm = mem.lp[key] ?? 0
+            if row < 0 || mem.lp[key] == nil {
+                let toks = J.tokens(r.piece)
                 let (rows, later) = try J.feed(parents: [0], seqs: [toks])
                 row = rows[0]
                 lm = Double(J.nextLogp(rows: [0], toks: [toks[0]])[0]) + later[0].reduce(0.0) { $0 + Double($1) }
                 mem.refs[row] = mem.refs[row] ?? 0  // the root holds it from `add` on
-                mem.fragLm = lm
+                mem.lp[key] = lm
             }
-            root = Hyp(frag, false, "word", 0, lm, lam * lm, row: row, run: Run(text: fragPiece, base: 0, baseLm: 0))
+            // After a digit, a tapped word joins as typed ("70" and "k" give "70k"), as the keyboard writes it.
+            let l = r.text.unicodeScalars.last!
+            let last = Edits.digit(l) ? "digit" : Edits.alnum(l) ? "word" : "punct"
+            add(0, Hyp(r.text, r.space, last, -r.cost, lm, -r.cost + lam * lm, row: row, node: node,
+                       run: Run(text: r.piece, base: 0, baseLm: 0)))
         }
-        add(0, root)
         for i in 0...n {
             if let stop, stop() {  // the rows that the hypotheses still to come hold go back to the pool
                 for j in i...n { for h in pending[j] { drop(h) } }
@@ -300,6 +367,7 @@ public final class TouchDecoder {
                 beamNow = [keep]
             }
             if i == n {
+                if final && !rightText.isEmpty && !beamNow.isEmpty { beamNow = try readRight(beamNow) }
                 for h in beamNow { drop(h) }
                 if sess != nil {
                     for node in mem.rows.keys.filter({ !touched.contains($0) }) { unref(mem.rows.removeValue(forKey: node)!) }
@@ -336,6 +404,7 @@ public final class TouchDecoder {
                                        rest: h.rest, back: h.back, node: h.node, over: h.over, run: h.run))
                         continue
                     }
+                    if a.cont && h.text != a.root { continue }  // the rest of another root's word
                     let (sep, pen, due) = join(h, a)
                     var (texts, costs) = (a.texts, a.costs)
                     if a.kind == "word" && !a.typed {
@@ -344,8 +413,15 @@ public final class TouchDecoder {
                             (texts, costs) = Rules.sentenceForms(texts, costs)
                         }
                     }
+                    let goneWord = a.kind == "word" && !a.typed ? gone : nil
+                    let start = goneWord != nil && !a.cont
+                        && (h.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? cutStart : Rules.startsSentence(h.text + sep))
                     for (f, form) in texts.enumerated() {
-                        let ev = h.ev + a.ev + a.prior + pen - (costs.isEmpty ? 0 : caseWeight * costs[f])
+                        var ev = h.ev + a.ev + a.prior + pen - (costs.isEmpty ? 0 : caseWeight * costs[f])
+                        if let goneWord {  // the user just deleted this word here: giving it back costs `deletedCost`
+                            let shown = a.cont ? Rules.fragment(h.text) + form : (start ? CaseTable.cap(form) : form)
+                            if shown == goneWord { ev -= builder.cfg.deletedCost }
+                        }
                         let piece = sep + form
                         if J.tokens(piece).isEmpty { continue }
                         let ext = h.over ? nil : extend(h, piece)
@@ -458,45 +534,49 @@ public final class TouchDecoder {
         return p
     }
 
-    /// The text before the word in progress, as the field shows it, with the space due before that word
+    /// The text before the word in progress, as the field shows it after the root, with the space due before that word
     /// (kb/decoder.py, _head). nil if the message ends in no letter tap, or if a word on the best path crosses the
-    /// word's start.
-    func head(_ live: [Touch], _ best: Hyp, _ before: String) -> String? {
+    /// word's start. For the first word, "": as typed, also when it may end the root's last word.
+    func head(_ live: [Touch], _ best: Hyp, _ cut: String, _ root: Root) -> String? {
         let p = runStart(live)
         guard p < live.count else { return nil }
         var h = best, pos = live.count
         while pos > p, let b = h.back { (h, pos) = (b.prev, b.start) }
         guard pos == p else { return nil }
-        // The first word: as typed, also when it may end the field's word.
-        guard !h.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, frag.isEmpty || h.back != nil || h.space
-        else { return "" }
+        guard h.back != nil, !h.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
         var first: (String, String)?, g = h
         while let b = g.back {
             if b.arc.kind == "word" { first = (b.arc.texts[0], b.form) }
             g = b.prev
         }
         let gap = h.space || h.last == "punct" || h.last == "word" ? " " : ""  // as join puts a tapped word after it
-        let text = finishText(h.text, first, before)
+        let text = finishText(h.text, first, cut, root)
         return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? gap : text + gap
     }
 
-    /// Rules.finish, with the field's word (`frag`) taken off the front (kb/decoder.py, _finish). A new word after that
-    /// word keeps its space: the keyboard writes letter taps onto the field's text with none of its own.
-    func finishText(_ text: String, _ first: (String, String)?, _ before: String) -> String {
-        guard !frag.isEmpty else { return Rules.finish(text, first, before) }
-        var u = String.UnicodeScalarView()
-        u.append(contentsOf: text.unicodeScalars.dropFirst(frag.unicodeScalars.count))
-        let rest = String(u)
-        let body = rest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : Rules.finish(rest, first, before)
-        return (rest.unicodeScalars.first?.properties.isWhitespace == true && !body.isEmpty ? " " : "") + body
+    /// Rules.finish for the text after the root (kb/decoder.py, _finish); `cut` is the field before the root. A new
+    /// word after the root keeps its space: the keyboard writes letter taps onto the field's text with none of its own.
+    /// Letters that end the root's last word are finished with that word, so that they are not read as a word of their
+    /// own: "th" and "i" stay "thi", not "thI".
+    func finishText(_ text: String, _ first: (String, String)?, _ cut: String, _ root: Root) -> String {
+        guard !root.text.isEmpty else { return Rules.finish(text, first, cut) }
+        let rest = Edits.str(text.unicodeScalars.dropFirst(root.text.unicodeScalars.count))
+        if rest.unicodeScalars.allSatisfy(Edits.space) { return "" }
+        let lead = cut + root.text
+        if Edits.space(rest.unicodeScalars.first!) { return " " + Rules.finish(rest, first, lead + (root.space ? " " : "")) }
+        let w = Rules.fragment(root.text)
+        if w.isEmpty { return Rules.finish(rest, first, lead) }  // glued to a digit or a mark: a word of its own
+        let n = w.unicodeScalars.count
+        let joined = Rules.finish(w + rest, nil, Edits.str(lead.unicodeScalars.dropLast(n)))
+        return Edits.str(joined.unicodeScalars.dropFirst(n))
     }
 
     func memory(_ session: String?) -> SearchMemory? {
         guard let session else { return nil }
-        if sess == nil || sess!.id != session || sess!.epoch != judge.epoch || sess!.frag != fragPiece
+        if sess == nil || sess!.id != session || sess!.epoch != judge.epoch || sess!.roots != rootKey
             || sess!.intern.count > 300_000 {
             forget()
-            sess = SearchMemory(id: session, epoch: judge.epoch, frag: fragPiece)
+            sess = SearchMemory(id: session, epoch: judge.epoch, roots: rootKey)
         }
         return sess
     }
@@ -516,21 +596,36 @@ public final class TouchDecoder {
         try judge.setPrompt(Self.prompt(context, before: useBefore ? before : ""))
     }
 
-    /// Decode the whole message (kb/decoder.py, decode). `live`: the touches that are not deleted.
+    /// Decode the whole message (kb/decoder.py, decode). `live`: the touches that are not deleted. An edit also gives
+    /// `after`, the text after the cursor, and `deleted`, what the user deleted at the cursor (Edits). Its result's
+    /// `back` is the number of scalars at the end of `before` that `text` takes the place of, and its `text` is exact.
     public func decode(_ live: [Touch], context: [Message], session: String?, final: Bool = true, before: String = "",
-                       swipe: (Int) -> SwipeRead) throws -> Result {
+                       after: String = "", deleted: String = "", swipe: (Int) -> SwipeRead) throws -> Result {
         let t0 = Date()
-        frag = builder.cfg.wordEnd && !live.isEmpty ? Rules.fragment(before) : ""
-        var c = String.UnicodeScalarView()
-        c.append(contentsOf: before.unicodeScalars.dropLast(frag.unicodeScalars.count))
-        let cut = String(c)  // the text before the message, without that word
+        let cfg = builder.cfg
+        let edit = cfg.edits && !live.isEmpty && Edits.isEdit(after: after, deleted: deleted)
+        let win = edit ? Edits.window(before: before, after: after, deleted: deleted)
+            : (cfg.wordEnd && !live.isEmpty ? Rules.fragment(before) : "")
+        let cut = Edits.str(before.unicodeScalars.dropLast(win.unicodeScalars.count))  // the field before the window
         let use = useBefore ? cut : ""
         freshLine = useBefore && Rules.rstrip(use, " \t").hasSuffix("\n")
         builder.afterWord = before.last.map { $0.isLetter || $0.isNumber } ?? false
-        builder.frag = frag
         let glued = freshLine || (!use.trimmingCharacters(in: CharacterSet(charactersIn: " \t")).isEmpty
                                   && use.unicodeScalars.last?.properties.isWhitespace != true)  // "(word" has no space
-        fragPiece = frag.isEmpty || glued ? frag : " " + frag
+        // The cut variant comes after the lattice, which tells whether the taps spell the cut word again.
+        let texts = edit ? Edits.variants(window: win, after: after, deleted: deleted, again: false, softMark: cfg.softMark)
+            : [(win, 0.0)]
+        roots = texts.map { text, cost in
+            let body = Rules.rstrip(text, " \t"), space = body != text
+            return Root(text: body, piece: glued || body.isEmpty ? body : " " + body, cost: cost, space: space,
+                        frag: cfg.wordEnd && !space ? Rules.fragment(body) : "")
+        }
+        let fr = roots.first { !$0.frag.isEmpty }
+        (builder.frag, builder.fragRoot) = (fr?.frag ?? "", fr?.text ?? "")
+        rootKey = roots.map(\.piece).joined(separator: "\u{0}")
+        cutStart = Rules.startsSentence(cut)
+        rightText = edit ? Edits.rightPiece(after: after, words: cfg.afterWords) : ""
+        gone = edit ? Edits.deletedWord(deleted) : nil
         try judge.setPrompt(Self.prompt(context, before: use))
         let passes = judge.passes
         let lat: [[Arc]]
@@ -543,6 +638,15 @@ public final class TouchDecoder {
             lat = builder.fitTaps(live, stop: stop, swipe: swipe).1
         }
         if let stop, stop() { throw Stopped() }
+        if edit, let l = win.unicodeScalars.last, Edits.letter(l) {  // a cut word typed again from its start
+            let word = win.lowercased()
+            let again = lat[0].contains { $0.kind == "word" && !$0.cont && $0.texts[0].lowercased().hasPrefix(word) }
+            if again && Edits.variants(window: win, after: after, deleted: deleted, again: true,
+                                       softMark: cfg.softMark).count > roots.count {
+                roots.append(.empty)
+                rootKey = roots.map(\.piece).joined(separator: "\u{0}")
+            }
+        }
         let t1 = Date()
         let hold = session != nil && !final && holdWords ? holdPoint(live, session!) : nil
 
@@ -589,9 +693,35 @@ public final class TouchDecoder {
             if b.arc.kind == "word" { first = (b.arc.texts[0], b.form) }
             h = b.prev
         }
-        return Result(text: finishText(best.text, first, before), held: held, passes: judge.passes - passes,
+        let root = roots.first { $0.text == h.text } ?? .empty
+        var text = finishText(best.text, first, cut, root), hd = head(live, best, cut, root)
+        var back: Int?, right: Double?
+        if edit {
+            // The field as the decode leaves it, against the field now: the end of `before` that changes, and the
+            // text that takes its place. The head is the field up to the word in progress, from the same place.
+            var pad = ""
+            if root.text.isEmpty, let t0 = text.unicodeScalars.first, t0 != " ", t0 != ".", let c0 = cut.unicodeScalars.last,
+               !Edits.space(c0) {
+                // No window: the space that the keyboard puts after the field's text (`sep`) for a swipe or a space
+                // tap, or after a mark. An edit's text is exact, so the keyboard puts none of its own.
+                let e = live[0], tap = e.type == "tap" && builder.layers[e.la]?.nearest(e.x, e.y) == " "
+                if e.isSwipe || tap || ".,!?;:".unicodeScalars.contains(c0) { pad = " " }
+            }
+            let full = Array((cut + root.text + pad + text).unicodeScalars), b = Array(before.unicodeScalars)
+            var k = 0
+            while k < min(full.count, b.count) && full[k] == b[k] { k += 1 }
+            (text, back, right) = (Edits.str(full[k...]), b.count - k, (best.right * 1000).rounded() / 1000)
+            if var h0 = hd {
+                if h0.isEmpty, let l = root.text.unicodeScalars.last {  // the first word: after the root's space, or a mark's
+                    h0 = root.space || ".,!?;:".unicodeScalars.contains(l) ? " " : ""
+                }
+                let hfull = Array((cut + root.text + pad + h0).unicodeScalars)
+                hd = hfull.count >= k && Array(hfull[..<k]) == Array(b[..<k]) ? Edits.str(hfull[k...]) : nil
+            }
+        }
+        return Result(text: text, held: held, passes: judge.passes - passes,
                       latticeMs: 1000 * t1.timeIntervalSince(t0), ms: 1000 * Date().timeIntervalSince(t0),
-                      head: head(live, best, before))
+                      head: hd, back: back, right: right)
     }
 }
 

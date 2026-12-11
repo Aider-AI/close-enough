@@ -319,6 +319,7 @@ struct DFile: Decodable {
     struct Ctx: Decodable { let who: String; let text: String }
     struct Req: Decodable { let ev: [Int]; let final: Bool; let before: String; let context: [Ctx]; let text: String; let held: String?; let passes: Int; let ms: Double
         let head: String??  // missing in cases dumped before it existed
+        let after: String?, deleted: String?, back: Int?  // an edit's (Edits.swift); missing in older cases
     }
     struct Msg: Decodable { let touches: [Touch]; let swipes: [LCase.Sw]; let requests: [Req] }
     let messages: [Msg]
@@ -341,15 +342,15 @@ if args.count == 6 || args.count == 7, args[1] == "decode" {
         for r in m.requests {
             let live = r.ev.map { m.touches[$0] }
             let res = try dec.decode(live, context: r.context.map { .init(who: $0.who, text: $0.text) }, session: "case-\(k)",
-                                     final: r.final, before: r.before) { i in
+                                     final: r.final, before: r.before, after: r.after ?? "", deleted: r.deleted ?? "") { i in
                 let s = m.swipes[live[i].sw!]
                 return (s.cands.map { ($0.word, $0.ev) }, s.spelled)
             }
             all += 1
-            ok = res.text == r.text
+            ok = res.text == r.text && res.back == r.back
             if ok { same += 1 } else if shown < 6 {
                 shown += 1
-                print("message \(k), final \(r.final): Python \(r.text.debugDescription.suffix(60)) | Swift \(res.text.debugDescription.suffix(60))")
+                print("message \(k), final \(r.final): Python \(r.text.debugDescription.suffix(60)) back \(r.back.map(String.init) ?? "-") | Swift \(res.text.debugDescription.suffix(60)) back \(res.back.map(String.init) ?? "-")")
             }
             if res.held == r.held { sameHeld += 1 }
             if case .some(let want) = r.head {

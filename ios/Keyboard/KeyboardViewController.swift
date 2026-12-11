@@ -99,7 +99,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     /// typed as two messages would split in two. Where the decoder reads such taps as a new word, its text starts with
     /// the space.
     private var sep: String {
-        guard let c = beforeEnd, !c.isWhitespace, let first = liveEvents.first else { return "" }
+        guard !edit, let c = beforeEnd, !c.isWhitespace, let first = liveEvents.first else { return "" }
         if isSpace(first) && startsWithDot { return "" }  // two quick spaces after the word before: ". "
         if first.type == "swipe" || isSpace(first) || ".,!?;:".contains(c) { return " " }
         return ""
@@ -120,6 +120,14 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     // the text after the cursor at its start, and the last logged message with the time it ended.
     private var msgID = ""
     private var after = ""
+    // An edit (KBDecoder.Edits): a message typed with text after the cursor, or right after deletions at the cursor.
+    // Its window, the end of the field before the cursor that the decoder may write again ("it.", "are. "), is the
+    // message's from its start: `before` is the field before the window, and `shown` starts as the window. The decoder
+    // reads `after`, and `msgDeleted`: what the user deleted at the cursor just before the message.
+    private var edit = false, window = "", msgDeleted = ""
+    // The deletions at the cursor outside any message since the last message or cursor move, in the field's order, and
+    // the field before the cursor after the last of them. A message that starts with the field so is right after them.
+    private var deletedHere = "", deletedAt = ""
     private var prevMsg: String?
     private var prevEnd = Date.distantPast
     static let afterMax = 500
@@ -163,7 +171,10 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     #endif
     private var shown = ""  // what this message has put before the cursor, `sep` included
     // This message's decodes, oldest first. `head` is the text before the word in progress (TouchDecoder.head).
-    private var decodes: [(ids: [Int], text: String, head: String?, final: Bool)] = []
+    private var decodes: [Decoded] = []
+    /// A decode of the message's first touches `ids`. For an edit, `back` is how much of the window its text takes the
+    /// place of (TouchDecoder.Result.back); `text` and `head` follow the rest of the window.
+    private typealias Decoded = (ids: [Int], text: String, head: String?, final: Bool, back: Int)
     // The word in progress shows its keys as typed, so that it does not change under the finger, and so that a
     // prefix typed in a search field to get the app's suggestions stays as typed. Its decoded reading replaces it
     // when the word ends (a space, a mark, a swipe), at return or a cursor move, or `revealMs` after the last touch
@@ -669,6 +680,14 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         beforeEnd = text.last
         before = String(text.suffix(Self.beforeMax))
         after = String((textDocumentProxy.documentContextAfterInput ?? "").prefix(Self.afterMax))
+        msgDeleted = Self.sameEnd(text, deletedAt) ? deletedHere : ""
+        (deletedHere, deletedAt) = ("", "")
+        edit = Edits.isEdit(after: after, deleted: msgDeleted)
+        window = edit ? Edits.window(before: before, after: after, deleted: msgDeleted) : ""
+        if !window.isEmpty {  // the window is the message's: the decode may write it again
+            before = Edits.str(before.unicodeScalars.dropLast(window.unicodeScalars.count))
+            shown = window
+        }
         msgID = String(UUID().uuidString.prefix(8)).lowercased()
         #if KB_DEV
         msgDoc = docID()
@@ -731,8 +750,10 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         wantFinal = false
         scheduleReveal(keep: keep)
         if liveEvents.isEmpty {  // every touch of the message is deleted
-            apply("", now: true)
+            apply(window, now: true)  // an edit's window as it was
+            let (gone, at) = (msgDeleted, before + window)
             resetMessage()
+            (deletedHere, deletedAt) = (gone, at)  // the deletions before the message go on
             return
         }
         render()
@@ -777,10 +798,11 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     /// that no decode has covered yet. A swipe shows nothing until a decode covers it.
     private func target() -> String {
         let live = liveEvents
-        guard !live.isEmpty else { return "" }
-        var text = "", used = 0
+        guard !live.isEmpty else { return window }
+        var text = "", used = 0, back = 0
         if let d = newestDecode(live), !d.ids.isEmpty {
             used = d.ids.count
+            back = d.back
             // The decode's word in progress (from touch p on) shows its keys, after the decode's text before it,
             // until the decode of its end (a later touch) or `revealed`.
             let p = runStart(Array(live.prefix(used)))
@@ -805,6 +827,11 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
             }
             text += live[k].shift != nil ? c.uppercased() : c
         }
+        if edit {  // the decode's text follows the window less `back`; its spaces are its own
+            let base = Edits.str(window.unicodeScalars.dropLast(min(back, window.unicodeScalars.count)))
+            if text.isEmpty { return base + (live.allSatisfy(isSpace) && base.last.map { !$0.isWhitespace } == true ? " " : "") }
+            return base + text
+        }
         // A message of space taps only puts its space in at once, as iOS does: the user may be splitting two words.
         // A space that waits for a letter is lost at a cursor move or a dismissal.
         if text.isEmpty { return live.allSatisfy(isSpace) ? sep : "" }
@@ -814,8 +841,16 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         return sep + text
     }
 
+    /// An edit's window less what the newest decode takes the place of, and how much that is (in unicode scalars). If
+    /// the field does not show that part of the window, the whole window.
+    private func windowKept() -> (kept: String, back: Int) {
+        let n = window.unicodeScalars.count, back = min(newestDecode(liveEvents)?.back ?? 0, n)
+        let kept = Edits.str(window.unicodeScalars.dropLast(back))
+        return shown.hasPrefix(kept) ? (kept, back) : ("", n)
+    }
+
     /// The newest decode of the first touches of `live`.
-    private func newestDecode(_ live: [TouchEvent]) -> (ids: [Int], text: String, head: String?, final: Bool)? {
+    private func newestDecode(_ live: [TouchEvent]) -> Decoded? {
         let ids = live.map(\.id)
         return decodes.last(where: { $0.ids.count <= ids.count && Array(ids.prefix($0.ids.count)) == $0.ids })
     }
@@ -930,13 +965,23 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     /// Deletes before the cursor outside any message: the selection if there is one, else one character. The Debug
     /// build keeps what went for the next "edit" record.
     private func deleteOutside() {
-        #if KB_DEV
         let selected = textDocumentProxy.selectedText ?? ""
-        editDeleted = (selected.isEmpty ? String((textDocumentProxy.documentContextBeforeInput ?? "").suffix(1)) : selected)
-            + editDeleted
+        let b = textDocumentProxy.documentContextBeforeInput ?? ""
+        let gone = selected.isEmpty ? String(b.suffix(1)) : selected
+        #if KB_DEV
+        editDeleted = gone + editDeleted
         #endif
+        if !Self.sameEnd(b, deletedAt) { deletedHere = "" }  // the cursor moved since the last deletion
+        deletedHere = gone + deletedHere
+        deletedAt = selected.isEmpty ? String(b.dropLast()) : b
         textDocumentProxy.deleteBackward()
         noteEdit()
+    }
+
+    /// Whether two texts before the cursor end alike: the proxy can give only the end of a long text, and how much of
+    /// it can change with each edit.
+    private static func sameEnd(_ a: String, _ b: String) -> Bool {
+        !a.isEmpty && !b.isEmpty ? a.suffix(40) == b.suffix(40) : a.isEmpty && b.isEmpty
     }
 
     /// The field changed, or the cursor moved, with no message open: the "edit" record waits for a quiet spell.
@@ -1128,7 +1173,11 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
     private func endMessage(_ reason: String) {
         #if KB_DEV
         if !liveEvents.isEmpty {
-            let text = String(shown.dropFirst(sep.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            // An edit's text follows the part of its window that stayed (`back` less than `before`), with its own
+            // spaces: only the trailing ones go.
+            let (kept, back) = windowKept()
+            let text = !edit ? String(shown.dropFirst(sep.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                : String(shown.dropFirst(kept.count)).replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression)
             // Only a message that was sent is a "send" (the yardstick reads those); the others are kept as "end".
             let sent = (reason == "return" || reason == "cleared") && !text.isEmpty
             // "end_before" and "end_after" are the field around the cursor now: after a "moved" end, the cursor's
@@ -1138,9 +1187,10 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
             var rec: [String: Any] = [
                 "kind": !sent ? "end" : Self.simulator ? "test" : "send",
                 "source": Self.simulator ? "ios-sim" : "ios", "end": reason, "session": session,
-                "events": events.map { $0.json() }, "context": [Any](), "before": before, "literal": literal,
+                "events": events.map { $0.json() }, "context": [Any](), "before": before + window, "literal": literal,
                 "decoded": decodes.last?.text ?? "", "final": text, "edited": false, "model": model,
                 "shorthand": false, "msg": msgID, "after": after,
+                "edit": edit, "window": window, "deleted": msgDeleted, "back": back,
                 "end_before": String((textDocumentProxy.documentContextBeforeInput ?? "").suffix(Self.beforeMax)),
                 "end_after": String((textDocumentProxy.documentContextAfterInput ?? "").prefix(Self.afterMax)),
                 "doc": msgDoc, "traits": msgTraits, "end_doc": docID(),
@@ -1159,7 +1209,8 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
             rec["ts"] = Date().timeIntervalSince1970
             queue(rec)
             // The copy for per-user learning, on the phone (LearnStore; the app trains on it).
-            if sent && !Self.simulator { LearnStore.append(json(rec)) }
+            // An edit is left out: the learner decodes `before` and its touches with no window.
+            if sent && !Self.simulator && !edit { LearnStore.append(json(rec)) }
             if piecesFlagged { logFlag([msgID], on: true, extra: ["auto": true]) }  // a piece typed after the flag
             if sent {
                 saveLastSent(msgs: pieces + [msgID], text: text, flagged: piecesFlagged)
@@ -1187,10 +1238,13 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
 
     /// Keeps the ended message's touches and text for checkSelection.
     private func keepRecent() {
-        let text = String(shown.dropFirst(sep.count)).replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression)
+        // An edit's text after the part of its window that stayed: the window's words have no touches here.
+        let base = windowKept().kept
+        let text = String(shown.dropFirst(base.isEmpty ? sep.count : base.count))
+            .replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression)
         guard !text.isEmpty, let data = try? JSONSerialization.data(withJSONObject: liveEvents.map { $0.json() }) else { return }
         recent.removeAll { $0.msg == msgID }
-        recent.append(Recent(msg: msgID, events: data, before: before, text: text))
+        recent.append(Recent(msg: msgID, events: data, before: before + base, text: text))
         if recent.count > Self.recentMax { recent.removeFirst() }
     }
 
@@ -1484,6 +1538,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         #endif
         beforeEnd = nil
         before = ""
+        (edit, window, msgDeleted) = (false, "", "")
         decodes = []
         decodedSeq = -1
         finalSeq = -1
@@ -1572,8 +1627,8 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
         let stoppable = fin && awaiting == 0
         inflightStoppable = stoppable
         let body = json([
-            "session": session, "seq": s, "events": events.map { $0.json() }, "context": [Any](), "before": before,
-            "shorthand": false, "final": fin,
+            "session": session, "seq": s, "events": events.map { $0.json() }, "context": [Any](), "before": before + window,
+            "after": edit ? after : "", "deleted": msgDeleted, "shorthand": false, "final": fin,
         ])
         Task { [weak self] in
             guard let self else { return }
@@ -1621,7 +1676,7 @@ final class KeyboardViewController: UIInputViewController, KeysViewDelegate {
                 self.note = err
                 self.render()
             } else if m == self.message {
-                self.decodes.append((ids, out.text ?? "", out.head, fin))
+                self.decodes.append((ids, out.text ?? "", out.head, fin, out.back ?? 0))
                 if self.decodes.count > 64 { self.decodes.removeFirst(self.decodes.count - 64) }
                 self.decodedSeq = s
                 if fin { self.finalSeq = s }
