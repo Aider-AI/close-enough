@@ -4,6 +4,7 @@
 //   outbox_test send URL DIR     send the outbox; print the batches left
 //   outbox_test cap DIR          put 10 batches of 1,000 bytes under a cap of 3,500 bytes; print the names left
 //   outbox_test junk DIR         put a batch that is not DEFLATE
+//   outbox_test many DIR         put 4,000 batches, then print the median time in ms of one more put
 import Foundation
 
 let a = CommandLine.arguments
@@ -43,6 +44,7 @@ case "cap":
         newest.append(Outbox.files().last!.lastPathComponent)
         Thread.sleep(forTimeInterval: 0.002)  // a new millisecond for each name
     }
+    Outbox.settle()
     let left = Outbox.files().map(\.lastPathComponent)
     print(left == Array(newest.suffix(3)) ? "ok" : "bad: left \(left), newest \(newest)")
 case "two":  // two clients in one process (the app has two) send one new batch at once
@@ -61,6 +63,18 @@ case "junk":
     Outbox.dirOverride = URL(fileURLWithPath: a[2])
     Outbox.put(Data("not deflate".utf8))
     print(Outbox.files().count)
+case "many":  // the keyboard puts a batch on the main thread as it appears: its time must not grow with the outbox
+    Outbox.dirOverride = URL(fileURLWithPath: a[2])
+    let b = Data(repeating: 7, count: 7000)
+    for _ in 0..<4000 { Outbox.put(b) }
+    Outbox.settle()
+    var ms: [Double] = []
+    for _ in 0..<21 {
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        Outbox.put(b)
+        ms.append(Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6)
+    }
+    print(Int(ms.sorted()[10].rounded(.up)))
 default:
     fatalError("unknown step \(a[1])")
 }

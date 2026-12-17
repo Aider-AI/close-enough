@@ -84,18 +84,24 @@ final class Client: @unchecked Sendable {
             return true
         }
         guard start else { return }
-        Task { [self] in
+        // Utility priority: a long run after the server was away must not take the CPU from the decoder. One listing
+        // for each pass over the folder, not one for each batch: a listing of thousands of batches costs milliseconds.
+        Task(priority: .utility) { [self] in
             var tried = Set<String>()
-            while let f = Outbox.files().first(where: { !tried.contains($0.lastPathComponent) }) {
-                tried.insert(f.lastPathComponent)
-                guard let body = try? Data(contentsOf: f) else { continue }
-                var req = post("api/batch", body)
-                req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-                req.setValue(f.deletingPathExtension().lastPathComponent, forHTTPHeaderField: "X-Batch-Id")
-                req.timeoutInterval = 30
-                guard let code = ((try? await http.data(for: req))?.1 as? HTTPURLResponse)?.statusCode,
-                      code == 200 || (400..<500).contains(code) else { break }
-                try? FileManager.default.removeItem(at: f)
+            sending: while true {
+                let todo = Outbox.files().filter { !tried.contains($0.lastPathComponent) }
+                if todo.isEmpty { break }
+                for f in todo {
+                    tried.insert(f.lastPathComponent)
+                    guard let body = try? Data(contentsOf: f) else { continue }
+                    var req = post("api/batch", body)
+                    req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+                    req.setValue(f.deletingPathExtension().lastPathComponent, forHTTPHeaderField: "X-Batch-Id")
+                    req.timeoutInterval = 30
+                    guard let code = ((try? await http.data(for: req))?.1 as? HTTPURLResponse)?.statusCode,
+                          code == 200 || (400..<500).contains(code) else { break sending }
+                    try? FileManager.default.removeItem(at: f)
+                }
             }
             let others = Self.lock.withLock { () -> [@Sendable (Int) -> Void] in
                 Self.sending = false
@@ -163,28 +169,60 @@ enum Outbox {
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 
-    /// Adds one batch, then removes the oldest batches while the outbox holds more than `cap` bytes. A failure is
-    /// silent: the log must not hold up typing.
+    /// The waiting batches with their sizes, oldest first. The sizes come with the listing, not from one call for
+    /// each file.
+    static func sized() -> [(url: URL, bytes: Int)] {
+        guard let d = dir, let all = try? FileManager.default.contentsOfDirectory(
+            at: d, includingPropertiesForKeys: [.fileSizeKey])
+        else { return [] }
+        return all.filter { $0.pathExtension == "z" && !$0.lastPathComponent.hasPrefix(".") }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            .map { ($0, (try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+    }
+
+    /// Adds one batch now, and has the cap applied on `trimQueue`. The keyboard calls this on the main thread as it
+    /// appears and as it hides. With the server away for days the outbox held 3,800 batches, and a trim here took
+    /// up to 1.8 s of the main thread at each call. A failure is silent: the log must not hold up typing.
     static func put(_ batch: Data) {
         guard let d = dir else { return }
         let ms = Int64(Date().timeIntervalSince1970 * 1000)
         let name = "\(ms)-\(UUID().uuidString.prefix(8).lowercased()).z"
         try? batch.write(to: d.appendingPathComponent(name), options: .atomic)
-        let fm = FileManager.default
-        var sized = files().map { ($0, (try? fm.attributesOfItem(atPath: $0.path)[.size] as? Int) ?? 0) }
-        var total = sized.reduce(0) { $0 + $1.1 }
-        while total > cap, let (f, n) = sized.first {
-            try? fm.removeItem(at: f)
-            total -= n
-            sized.removeFirst()
+        let start = lock.withLock { () -> Bool in
+            if trimQueued { return false }
+            trimQueued = true
+            return true
+        }
+        guard start else { return }  // the trim that waits will see this batch
+        trimQueue.async {
+            lock.withLock { trimQueued = false }
+            trim()
         }
     }
 
+    private static let trimQueue = DispatchQueue(label: "outbox.trim", qos: .utility)
+    private static let lock = NSLock()
+    private static var trimQueued = false  // under `lock`
+
+    /// Removes the oldest batches while the outbox holds more than `cap` bytes.
+    static func trim() {
+        let fm = FileManager.default
+        var left = sized()
+        var total = left.reduce(0) { $0 + $1.bytes }
+        while total > cap, let (f, n) = left.first {
+            try? fm.removeItem(at: f)
+            total -= n
+            left.removeFirst()
+        }
+    }
+
+    /// Waits until the trims asked for so far are done (tests/outbox).
+    static func settle() { trimQueue.sync {} }
+
     /// The waiting batches and their size, for the host app.
     static func summary() -> (count: Int, bytes: Int) {
-        let fm = FileManager.default
-        let f = files()
-        return (f.count, f.reduce(0) { $0 + ((try? fm.attributesOfItem(atPath: $1.path)[.size] as? Int) ?? 0) })
+        let s = sized()
+        return (s.count, s.reduce(0) { $0 + $1.bytes })
     }
 }
 #endif

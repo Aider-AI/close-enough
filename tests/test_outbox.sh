@@ -69,4 +69,10 @@ echo "ok: two clients in one process make one upload"
 # 6. The cap: the oldest batches go first.
 [ "$("$bin" cap "$work/capbox")" = ok ] || fail "the cap should keep the newest 3 batches"
 echo "ok: past the cap, the oldest batches go"
+
+# 7. With 4,000 batches waiting, a put still takes about the time of one write. A put that listed and sized the
+#    whole outbox took about 200 ms here, and longer on the phone, where it held up the keys as they appeared.
+ms=$("$bin" many "$work/manybox")
+[ "$ms" -le 10 ] || fail "a put with 4,000 batches waiting took $ms ms"
+echo "ok: a put with 4,000 batches waiting takes $ms ms"
 echo "all outbox checks passed"
